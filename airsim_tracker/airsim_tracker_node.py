@@ -1,0 +1,683 @@
+# -*- coding: utf-8 -*-
+import cv2
+import threading
+import time
+import tensorrt as trt
+import pycuda.driver as cuda
+import numpy as np
+import cosysairsim as airsim
+import os
+import sys
+from collections import OrderedDict
+
+# Add pytracking to path
+current_dir = os.path.dirname(__file__)
+pytracking_path = os.path.join(current_dir)  # pytracking is in the same directory
+if pytracking_path not in sys.path:
+    sys.path.insert(0, pytracking_path)
+
+# Import NanoTrack
+from nanotrack import NanoTracker_trt
+
+# ROS2 Imports
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import Image
+from vision_msgs.msg import Detection2D, Detection2DArray, BoundingBox2D, ObjectHypothesisWithPose
+from cv_bridge import CvBridge
+
+# PyTracking imports - Handle both ROS2 and standalone modes
+PYTRACKING_AVAILABLE = False
+try:
+    # Method 1: Try to add the package directory to Python path
+    import rclpy
+    from ament_index_python.packages import get_package_share_directory
+    
+    # Get the package install directory
+    pkg_dir = get_package_share_directory('airsim_tracker')
+    # Construct path to the source directory (where pytracking actually is)
+    # Since we're using --symlink-install, the source should be linked
+    
+    # Method 2: Find the actual airsim_tracker module location
+    import airsim_tracker
+    module_path = os.path.dirname(airsim_tracker.__file__)
+    pytracking_path = module_path
+    
+    # Add to Python path
+    if pytracking_path not in sys.path:
+        sys.path.insert(0, pytracking_path)
+    
+    # Now try to import
+    from pytracking.evaluation import Tracker
+    PYTRACKING_AVAILABLE = True
+    print(f"PyTracking successfully imported (path: {pytracking_path})")
+    
+except Exception as e:
+    try:
+        # Fallback: try direct path method
+        current_dir = os.path.dirname(__file__)
+        if current_dir not in sys.path:
+            sys.path.insert(0, current_dir)
+        from pytracking.evaluation import Tracker
+        PYTRACKING_AVAILABLE = True
+        print(f"PyTracking successfully imported from fallback path: {current_dir}")
+    except ImportError as e2:
+        PYTRACKING_AVAILABLE = False
+        print(f"Warning: PyTracking not available - {e2}. Only CSRT tracker will be supported.")
+        print(f"Original error was: {e}")
+
+# --- Shared Data for Threading ---
+# 用于线程间通信的共享数据结构
+shared_data = {
+    "frame_to_process": None,
+    "new_detections": None,
+    "process_new_frame": False,
+    "detection_ready": False,
+    "idle": True,
+    "lock": threading.Lock(),
+    "exit_event": threading.Event()
+}
+
+class KalmanFilter:
+    """一个简单的卡尔曼滤波器用于物体追踪"""
+    def __init__(self):
+        self.kf = cv2.KalmanFilter(6, 4)
+        # 状态向量: [x, y, w, h, vx, vy] (中心点x, y, 宽高, x方向速度, y方向速度)
+        self.kf.measurementMatrix = np.array([
+            [1, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0, 0],
+            [0, 0, 0, 1, 0, 0]
+        ], np.float32)
+        self.kf.transitionMatrix = np.array([
+            [1, 0, 0, 0, 1, 0],
+            [0, 1, 0, 0, 0, 1],
+            [0, 0, 1, 0, 0, 0],
+            [0, 0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 0, 1]
+        ], np.float32)
+        self.kf.processNoiseCov = np.eye(6, dtype=np.float32) * 1e-2
+        self.kf.measurementNoiseCov = np.eye(4, dtype=np.float32) * 1e-1
+        self.kf.errorCovPost = np.eye(6, dtype=np.float32) * 1
+
+    def initialize(self, box):
+        """使用第一个检测框初始化滤波器"""
+        x, y, w, h = box
+        cx, cy = x + w / 2, y + h / 2
+        self.kf.statePost = np.array([cx, cy, w, h, 0, 0], np.float32)
+        self.kf.statePre = np.array([cx, cy, w, h, 0, 0], np.float32)
+
+    def predict(self):
+        """预测下一个状态"""
+        state = self.kf.predict()
+        cx, cy, w, h = state[0], state[1], state[2], state[3]
+        return int(cx - w / 2), int(cy - h / 2), int(w), int(h)
+
+    def correct(self, box):
+        """使用新的测量值校正状态"""
+        x, y, w, h = box
+        measurement = np.array([x + w / 2, y + h / 2, w, h], np.float32)
+        self.kf.correct(measurement)
+
+class TrackerWrapper:
+    """统一的追踪器包装类，支持 CSRT、PyTracking 和 NanoTrack"""
+    def __init__(self, tracker_type='csrt', tracker_name=None, tracker_param=None, 
+                 nanotrack_backbone=None, nanotrack_head=None):
+        self.tracker_type = tracker_type.lower()
+        self.tracker = None
+        self.initialized = False
+
+        print(f"Requested tracker type: {self.tracker_type} PYTRACKING_AVAILABLE={PYTRACKING_AVAILABLE} ")
+        
+        if self.tracker_type == 'csrt':
+            # OpenCV CSRT tracker
+            self.tracker = cv2.TrackerCSRT_create()
+        elif self.tracker_type == 'pytracking' and PYTRACKING_AVAILABLE:
+            # PyTracking tracker
+            if tracker_name is None or tracker_param is None:
+                # Default to dimp18 if not specified
+                tracker_name = 'dimp'
+                tracker_param = 'dimp18'
+            try:
+                print(f"Initializing PyTracking tracker: {tracker_name}_{tracker_param}")
+                self.tracker = Tracker(tracker_name, tracker_param)
+                self.pytracker = self.tracker.create_tracker_instance()
+            except Exception as e:
+                print(f"Failed to initialize PyTracking tracker {tracker_name}_{tracker_param}: {e}")
+                print("Falling back to CSRT tracker")
+                self.tracker_type = 'csrt'
+                self.tracker = cv2.TrackerCSRT_create()
+        elif self.tracker_type == 'nanotrack':
+            # NanoTrack tracker
+            if nanotrack_backbone is None or nanotrack_head is None:
+                print("NanoTrack requires backbone and head engine paths. Falling back to CSRT.")
+                self.tracker_type = 'csrt'
+                self.tracker = cv2.TrackerCSRT_create()
+            else:
+                try:
+                    print(f"Initializing NanoTrack tracker with backbone: {nanotrack_backbone}, head: {nanotrack_head}")
+                    self.tracker = NanoTracker_trt(nanotrack_backbone, nanotrack_head)
+                except Exception as e:
+                    print(f"Failed to initialize NanoTrack tracker: {e}")
+                    print("Falling back to CSRT tracker")
+                    self.tracker_type = 'csrt'
+                    self.tracker = cv2.TrackerCSRT_create()
+        else:
+            # Fallback to CSRT
+            print(f"Tracker type '{tracker_type}' not available. Falling back to CSRT.")
+            self.tracker_type = 'csrt'
+            self.tracker = cv2.TrackerCSRT_create()
+    
+    def initialize(self, frame, bbox):
+        """初始化追踪器"""
+        if self.tracker_type == 'csrt':
+            success = self.tracker.init(frame, tuple(bbox))
+            self.initialized = success
+            return success
+        elif self.tracker_type == 'pytracking':
+            try:
+                if self.pytracker:
+                    # PyTracking expects init_bbox in OrderedDict format
+                    init_info = {
+                        'init_bbox': OrderedDict({1: bbox}),
+                        'init_object_ids': [1],
+                        'object_ids': [1],
+                        'sequence_object_ids': [1]
+                    }
+                    out = self.pytracker.initialize(frame, init_info)
+                    self.initialized = True
+                    return True
+                else:
+                    # Fallback method for older PyTracking versions
+                    self.initialized = True
+                    return True
+            except Exception as e:
+                print(f"PyTracking initialization failed: {e}")
+                self.initialized = False
+                return False
+        elif self.tracker_type == 'nanotrack':
+            try:
+                # NanoTrack expects bbox in [x, y, w, h] format
+                self.tracker.init(frame, list(bbox))
+                self.initialized = True
+                return True
+            except Exception as e:
+                print(f"NanoTrack initialization failed: {e}")
+                self.initialized = False
+                return False
+        return False
+    
+    def update(self, frame):
+        """更新追踪器"""
+        if not self.initialized:
+            return False, None
+        
+        if self.tracker_type == 'csrt':
+            success, bbox = self.tracker.update(frame)
+            return success, bbox
+        elif self.tracker_type == 'pytracking':
+            try:
+                if self.pytracker:
+                    # PyTracking tracking
+                    info = OrderedDict()
+                    info['sequence_object_ids'] = [1]
+                    out = self.pytracker.track(frame, info)
+                    
+                    if 'target_bbox' in out and 1 in out['target_bbox']:
+                        bbox = out['target_bbox'][1]
+                        return True, bbox
+                    else:
+                        return False, None
+                else:
+                    return False, None
+            except Exception as e:
+                print(f"PyTracking update failed: {e}")
+                return False, None
+        elif self.tracker_type == 'nanotrack':
+            try:
+                result = self.tracker.track(frame)
+                if result and 'bbox' in result:
+                    # NanoTrack returns bbox in [cx-w/2, cy-h/2, w, h] format
+                    bbox = result['bbox']
+                    # Convert to tuple for consistency
+                    return True, tuple(bbox)
+                else:
+                    return False, None
+            except Exception as e:
+                print(f"NanoTrack update failed: {e}")
+                return False, None
+        return False, None
+
+def iou(boxA, boxB):
+    """计算两个边界框的交并比 (Intersection over Union)"""
+    xA = max(boxA[0], boxB[0])
+    yA = max(boxA[1], boxB[1])
+    xB = min(boxA[0] + boxA[2], boxB[0] + boxB[2])
+    yB = min(boxA[1] + boxA[3], boxB[1] + boxB[3])
+    interArea = max(0, xB - xA) * max(0, yB - yA)
+    boxAArea = boxA[2] * boxA[3]
+    boxBArea = boxB[2] * boxB[3]
+    denominator = float(boxAArea + boxBArea - interArea)
+    return interArea / denominator if denominator != 0 else 0.0
+
+def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id):
+    """运行TensorRT推理的工作线程"""
+    cuda.init()
+    device = cuda.Device(0)
+    ctx = device.make_context()
+    
+    try:
+        print("TensorRT worker thread started.")
+        TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
+        with open(engine_path, 'rb') as f, trt.Runtime(TRT_LOGGER) as runtime:
+            engine = runtime.deserialize_cuda_engine(f.read())
+        
+        context = engine.create_execution_context()
+
+        input_name = None
+        output_name = None
+        for i in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(i)
+            if engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
+                input_name = name
+            else:
+                output_name = name
+        
+        if not input_name or not output_name:
+            raise RuntimeError("Could not determine input and output tensor names.")
+
+        input_shape = engine.get_tensor_shape(input_name)
+        output_shape = engine.get_tensor_shape(output_name)
+
+        h_input = cuda.pagelocked_empty(trt.volume(input_shape), dtype=np.float32)
+        h_output = cuda.pagelocked_empty(trt.volume(output_shape), dtype=np.float32)
+        d_input = cuda.mem_alloc(h_input.nbytes)
+        d_output = cuda.mem_alloc(h_output.nbytes)
+        stream = cuda.Stream()
+
+        def preprocess_image(img, input_shape):
+            h, w, _ = img.shape
+            _, _, input_h, input_w = input_shape
+            scale = min(input_h / h, input_w / w)
+            new_h, new_w = int(h * scale), int(w * scale)
+            if (new_h == h) and (new_w == w):
+                rgb_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                dw, dh = 0, 0
+            else:
+                resized_img = cv2.resize(img, (new_w, new_h))
+                dw, dh = (input_w - new_w) / 2, (input_h - new_h) / 2
+                top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
+                left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+                padded_img = cv2.copyMakeBorder(resized_img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+                rgb_img = cv2.cvtColor(padded_img, cv2.COLOR_BGR2RGB)
+            chw_img = np.transpose(rgb_img, (2, 0, 1))
+            normalized_img = chw_img.astype(np.float32) / 255.0
+            return np.expand_dims(normalized_img, axis=0), (scale, (dw, dh))
+
+        def postprocess_output(output, scale_info):
+            scale, (dw, dh) = scale_info
+            output = output.transpose(0, 2, 1)[0]
+            scores = np.max(output[:, 4:], axis=1)
+            print(scores)
+            mask = scores >= conf_thresh
+            filtered_output = output[mask]
+            filtered_scores = scores[mask]
+            class_ids = np.argmax(filtered_output[:, 4:], axis=1)
+            cx, cy, w, h = filtered_output[:, :4].T
+            x1 = ((cx - dw - w / 2) / scale).astype(int)
+            y1 = ((cy - dh - h / 2) / scale).astype(int)
+            x2 = ((cx - dw + w / 2) / scale).astype(int)
+            y2 = ((cy - dh + h / 2) / scale).astype(int)
+            boxes = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
+            indices = cv2.dnn.NMSBoxes(boxes, filtered_scores, conf_thresh, nms_thresh)
+            final_boxes, final_class_ids = [], []
+            if len(indices) > 0:
+                for i in indices.flatten():
+                    final_boxes.append(boxes[i])
+                    final_class_ids.append(class_ids[i])
+            return final_boxes, final_class_ids
+
+        while not shared_data["exit_event"].is_set():
+            process_flag = False
+            local_frame = None
+            with shared_data["lock"]:
+                if shared_data["process_new_frame"]:
+                    process_flag, local_frame = True, shared_data["frame_to_process"]
+                    shared_data["idle"] = False
+                    shared_data["process_new_frame"] = False
+            
+            if process_flag and local_frame is not None:
+                # cv2.imshow("local_frame", local_frame)
+                # cv2.waitKey(1)
+                t0 = time.perf_counter()
+                input_tensor, scale_info = preprocess_image(local_frame, input_shape)
+                np.copyto(h_input, input_tensor.ravel())
+                cuda.memcpy_htod_async(d_input, h_input, stream)
+                context.set_tensor_address(input_name, int(d_input))
+                context.set_tensor_address(output_name, int(d_output))
+                context.execute_async_v3(stream_handle=stream.handle)
+                cuda.memcpy_dtoh_async(h_output, d_output, stream)
+                stream.synchronize()
+                output_np = h_output.reshape(output_shape)
+                all_boxes, all_class_ids = postprocess_output(output_np, scale_info)
+                target_detections = [box for box, cid in zip(all_boxes, all_class_ids) if cid >= target_class_id]
+                print(f"Detections: {all_boxes}, Target Detections: {target_detections}")
+                t1 = time.perf_counter()
+                print(f"YOLO processed in {(t1 - t0)*1000:.2f} ms")
+                
+                with shared_data["lock"]:
+                    shared_data["new_detections"] = target_detections if target_detections else None
+                    shared_data["detection_ready"] = True
+                    shared_data["idle"] = True
+            else:
+                time.sleep(0.001)
+    finally:
+        ctx.pop()
+        print("TensorRT worker thread finished.")
+
+class AirSimTrackerNode(Node):
+    def __init__(self):
+        super().__init__('airsim_tracker_node')
+
+        # --- ROS2参数声明 ---
+        self.declare_parameter('trt_engine_path', 'drone_int8.engine')
+        self.declare_parameter('target_class_id', 2)
+        self.declare_parameter('yolo_conf_threshold', 0.4)
+        self.declare_parameter('yolo_nms_threshold', 0.4)
+        self.declare_parameter('yolo_interval', 5)
+        self.declare_parameter('iou_reset_threshold', 0.3)
+        self.declare_parameter('iou_calibrate_threshold', 0.6)
+        self.declare_parameter('lost_max_count', 100)
+        self.declare_parameter('show_video', True)
+        
+        # --- 新增追踪器相关参数 ---
+        self.declare_parameter('tracker_type', 'csrt')  # 'csrt', 'pytracking', or 'nanotrack'
+        self.declare_parameter('pytracking_name', 'dimp')  # PyTracking tracker name
+        self.declare_parameter('pytracking_param', 'dimp18')  # PyTracking parameter file
+        self.declare_parameter('nanotrack_backbone', 'nanotrack_backbone_fp32.engine')  # NanoTrack backbone engine
+        self.declare_parameter('nanotrack_head', 'nanotrack_head_fp32.engine')  # NanoTrack head engine
+
+        # --- 获取参数 ---
+        self.TRT_ENGINE_PATH = self.get_parameter('trt_engine_path').get_parameter_value().string_value
+        self.TARGET_CLASS_ID = self.get_parameter('target_class_id').get_parameter_value().integer_value
+        self.YOLO_CONF_THRESHOLD = self.get_parameter('yolo_conf_threshold').get_parameter_value().double_value
+        self.YOLO_NMS_THRESHOLD = self.get_parameter('yolo_nms_threshold').get_parameter_value().double_value
+        self.YOLO_INTERVAL = self.get_parameter('yolo_interval').get_parameter_value().integer_value
+        self.IOU_RESET_THRESHOLD = self.get_parameter('iou_reset_threshold').get_parameter_value().double_value
+        self.IOU_CALIBRATE_THRESHOLD = self.get_parameter('iou_calibrate_threshold').get_parameter_value().double_value
+        self.LOST_MAX_COUNT = self.get_parameter('lost_max_count').get_parameter_value().integer_value
+        self.SHOW_VIDEO = self.get_parameter('show_video').get_parameter_value().bool_value
+        
+        # --- 获取追踪器参数 ---
+        self.TRACKER_TYPE = self.get_parameter('tracker_type').get_parameter_value().string_value
+        self.PYTRACKING_NAME = self.get_parameter('pytracking_name').get_parameter_value().string_value
+        self.PYTRACKING_PARAM = self.get_parameter('pytracking_param').get_parameter_value().string_value
+        self.NANOTRACK_BACKBONE = self.get_parameter('nanotrack_backbone').get_parameter_value().string_value
+        self.NANOTRACK_HEAD = self.get_parameter('nanotrack_head').get_parameter_value().string_value
+        
+        # --- ROS2 发布者和工具 ---
+        self.image_publisher = self.create_publisher(Image, '/airsim/image_raw', 10)
+        self.detection_publisher = self.create_publisher(Detection2D, '/fpv/target_bbox', 10)
+        self.bridge = CvBridge()
+
+        # --- 连接到 AirSim ---
+        # self.client = airsim.MultirotorClient()
+        # self.client.confirmConnection()
+        # self.get_logger().info("Successfully connected to AirSim.")
+        # self.image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
+
+        # --- 初始化追踪器和状态变量 ---
+        self.tracker = None
+        self.kf = KalmanFilter()
+        self.tracker_initialized = False
+        self.display_box = None
+        self.frame_count = 0
+        self.yolo_lost = 0
+
+        # --- 启动 TensorRT 工作线程 ---
+        self.trt_thread = threading.Thread(
+            target=trt_worker,
+            args=(self.TRT_ENGINE_PATH, self.YOLO_CONF_THRESHOLD, self.YOLO_NMS_THRESHOLD, self.TARGET_CLASS_ID),
+            daemon=True
+        )
+        self.trt_thread.start()
+
+        # --- 主处理循环的计时器 ---
+        # self.timer = self.create_timer(1.0 / 30.0, self.process_frame_callback) # 30 FPS
+        self.work_thread = threading.Thread(target=self.process, daemon=True)
+        self.work_thread.start()
+        
+        # --- 日志追踪器信息 ---
+        self.get_logger().info(f"Using tracker type: {self.TRACKER_TYPE}")
+        if self.TRACKER_TYPE == 'pytracking':
+            self.get_logger().info(f"PyTracking config: {self.PYTRACKING_NAME}_{self.PYTRACKING_PARAM}")
+
+    def read_image_from_airsim(self):
+        """从AirSim读取一帧图像"""
+        responses = self.client.simGetImages([self.image_request])
+        response = responses[0]
+        if response.image_data_uint8 and len(response.image_data_uint8) > 0:
+            img1d = np.frombuffer(response.image_data_uint8, dtype=np.uint8)
+            img_bgr = img1d.reshape(response.height, response.width, 3)
+            img_mono = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+            img_bgr = cv2.cvtColor(img_mono, cv2.COLOR_GRAY2BGR)
+            return img_bgr
+        return None
+
+    def process(self):
+        # Initialize CUDA context for this thread if using NanoTrack
+        if self.TRACKER_TYPE == 'nanotrack':
+            cuda.init()
+            self.cuda_device = cuda.Device(0)
+            self.cuda_ctx = self.cuda_device.make_context()
+            print("CUDA context initialized for process thread")
+        
+        try:
+            self.client = airsim.MultirotorClient()
+            self.client.confirmConnection()
+            self.get_logger().info("Successfully connected to AirSim.")
+            self.image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
+            while not shared_data["exit_event"].is_set():
+                self.process_frame_callback()
+            cv2.destroyAllWindows()
+        finally:
+            # Clean up CUDA context
+            if self.TRACKER_TYPE == 'nanotrack' and hasattr(self, 'cuda_ctx'):
+                self.cuda_ctx.pop()
+                print("CUDA context cleaned up for process thread")
+
+    def process_frame_callback(self):
+        """主回调函数，处理每一帧"""
+        frame = self.read_image_from_airsim()
+        if frame is None:
+            return
+        
+        # Gimbal control to keep AirSim camera pointing forward
+        interceptor_name = "Copter"
+        # self.client.enableApiControl(True, interceptor_name)
+        # pose = self.client.simGetObjectPose(interceptor_name)
+        pose = self.client.simGetVehiclePose(interceptor_name)
+        _, _, yaw_rad = airsim.quaternion_to_euler_angles(pose.orientation)
+        camera_orientation = airsim.euler_to_quaternion(0, 0, yaw_rad)  # 保持水平，只使用偏航角
+        # camera_orientation = airsim.euler_to_quaternion(-roll_rad, -pitch_rad, 0)  # 保持水平，只使用偏航角
+        # delta = airsim.Vector3r(-0.7, 0, -0.45)  # 相对于无人机位置的偏移
+        delta = airsim.Vector3r(0.3, 0.0, -0.45)  # 相对于无人机位置的偏移
+        self.client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
+        
+        t0 = time.perf_counter()
+
+        self.frame_count += 1
+        processed_frame = frame.copy()
+        print(f'self.tracker_initialized {self.tracker_initialized}')
+        # 1. 如果追踪器未初始化，则进行目标检测
+        if not self.tracker_initialized:
+            display_info, color = "Detecting...", (255, 255, 0)
+            with shared_data["lock"]:
+                if not shared_data["process_new_frame"]:
+                    shared_data["frame_to_process"] = processed_frame.copy()
+                    shared_data["process_new_frame"] = True
+
+            with shared_data["lock"]:
+                if shared_data["detection_ready"] and shared_data["new_detections"]:
+                    yolo_box = shared_data["new_detections"][0]
+                    shared_data["detection_ready"] = False
+                    
+                    # 创建新的追踪器包装器
+                    self.tracker = TrackerWrapper(
+                        tracker_type=self.TRACKER_TYPE,
+                        tracker_name=self.PYTRACKING_NAME,
+                        tracker_param=self.PYTRACKING_PARAM,
+                        nanotrack_backbone=self.NANOTRACK_BACKBONE,
+                        nanotrack_head=self.NANOTRACK_HEAD
+                    )
+                    
+                    # 初始化追踪器
+                    if self.tracker.initialize(processed_frame, yolo_box):
+                        self.kf.initialize(yolo_box)
+                        self.display_box = tuple(yolo_box)
+                        self.tracker_initialized = True
+                        self.yolo_lost = 0
+                        self.get_logger().info(f"Tracker initialized with {self.tracker.tracker_type} at: {yolo_box}")
+                    else:
+                        self.get_logger().error(f"Failed to initialize {self.tracker.tracker_type} tracker")
+                        self.tracker = None
+        
+        # 2. 如果追踪器已初始化，则进行追踪
+        else:
+            self.display_box = self.kf.predict()
+            if self.tracker is not None:
+                ok, tracker_box = self.tracker.update(processed_frame)
+
+                if ok and tracker_box is not None:
+                    self.kf.correct(tuple(map(int, tracker_box)))
+                    display_info, color = f"Tracking ({self.tracker.tracker_type})", (0, 255, 0)
+                else:
+                    display_info, color = "Predicting", (0, 165, 255)
+            else:
+                display_info, color = "No Tracker", (255, 0, 0)
+
+            # 定期运行YOLO进行校准或重置
+            if self.frame_count % self.YOLO_INTERVAL == 0:
+                with shared_data["lock"]:
+                    if not shared_data["process_new_frame"]:
+                        shared_data["frame_to_process"] = processed_frame.copy()
+                        shared_data["process_new_frame"] = True
+            
+            # 检查YOLO检测结果
+            yolo_detections = None
+            with shared_data["lock"]:
+                if shared_data["detection_ready"]:
+                    yolo_detections = shared_data["new_detections"]
+                    shared_data["detection_ready"] = False
+
+            if yolo_detections:
+                self.yolo_lost = 0
+                best_match_box, max_iou = None, -1
+                for det_box in yolo_detections:
+                    current_iou = iou(self.display_box, det_box)
+                    if current_iou > max_iou:
+                        max_iou, best_match_box = current_iou, det_box
+                
+                if best_match_box:
+                    # 如果追踪器丢失或IOU太低，用YOLO结果重置追踪器
+                    if not ok or max_iou < self.IOU_RESET_THRESHOLD:
+                        # 重新创建追踪器
+                        self.tracker = TrackerWrapper(
+                            tracker_type=self.TRACKER_TYPE,
+                            tracker_name=self.PYTRACKING_NAME,
+                            tracker_param=self.PYTRACKING_PARAM,
+                            nanotrack_backbone=self.NANOTRACK_BACKBONE,
+                            nanotrack_head=self.NANOTRACK_HEAD
+                        )
+                        if self.tracker.initialize(frame, best_match_box):
+                            self.kf.initialize(best_match_box)
+                            self.display_box = tuple(best_match_box)
+                            display_info, color = f"Re-initialized ({self.tracker.tracker_type})", (0, 255, 255)
+                        else:
+                            self.get_logger().error("Failed to re-initialize tracker")
+                    # 如果IOU足够高，用YOLO结果校准卡尔曼滤波器
+                    elif max_iou > self.IOU_CALIBRATE_THRESHOLD:
+                        self.kf.correct(best_match_box)
+                        display_info, color = "Calibrated", (255, 0, 255)
+            else: # 如果YOLO没有检测到目标
+                self.yolo_lost += 1
+                if self.yolo_lost >= self.LOST_MAX_COUNT:
+                    self.tracker_initialized = False
+                    self.display_box = None
+                    self.get_logger().warn("Target lost. Re-initializing detection.")
+
+        t1 = time.perf_counter()
+        print(f"Frame processed in {(t1 - t0)*1000:.2f} ms")
+        # 3. 绘制信息并发布
+        if self.display_box:
+            cv2.rectangle(processed_frame, self.display_box, color, 2, 1)
+            self.publish_detections(self.display_box, frame.shape[1], frame.shape[0])
+
+        cv2.putText(processed_frame, display_info, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
+        
+        # 发布图像消息
+        print('Publishing image frame...')
+        self.image_publisher.publish(self.bridge.cv2_to_imgmsg(processed_frame, "bgr8"))
+
+        # (可选) 显示本地视频窗口
+        if self.SHOW_VIDEO:
+            cv2.imshow("AirSim ROS2 Tracker", processed_frame)
+            if cv2.waitKey(1) & 0xFF == 27: # 按ESC键退出
+                pass
+                # self.destroy_node()
+                # rclpy.shutdown()
+
+    def publish_detections(self, box, img_width, img_height):
+        """发布检测到的边界框"""
+        # detection_array = Detection2DArray()
+        # detection_array.header.stamp = self.get_clock().now().to_msg()
+        # detection_array.header.frame_id = "camera_frame" # 或者其他合适的frame id
+
+        detection = Detection2D()
+        detection.header.stamp = self.get_clock().now().to_msg()
+        detection.header.frame_id = "camera_frame"  # 或者其他合适的frame id
+        x, y, w, h = box
+        
+        # 填充 BoundingBox2D
+        bbox = BoundingBox2D()
+        bbox.center.position.x = float(x + w / 2)
+        bbox.center.position.y = float(y + h / 2)
+        bbox.size_x = float(w)
+        bbox.size_y = float(h)
+        detection.bbox = bbox
+
+        # 填充类别和分数（这里是示例）
+        # hypothesis = ObjectHypothesisWithPose()
+        # hypothesis.hypothesis.class_id = str(self.TARGET_CLASS_ID)
+        # hypothesis.hypothesis.score = 1.0  # 因为这是追踪结果，所以置信度设为1.0
+        # detection.results.append(hypothesis)
+        
+        # detection_array.detections.append(detection)
+        self.detection_publisher.publish(detection)
+
+    def destroy_node(self):
+        """节点销毁时的清理工作"""
+        # self.get_logger().info("Shutting down...")
+        print("Shutting down...")
+        # self.timer.cancel()
+        shared_data["exit_event"].set()
+        self.work_thread.join()        
+        self.trt_thread.join()
+        # cv2.destroyAllWindows()
+        super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = AirSimTrackerNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+
+if __name__ == '__main__':
+    main()
+    rclpy.shutdown()

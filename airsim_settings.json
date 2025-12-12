@@ -1,0 +1,72 @@
+{
+  "SeeDocsAt": "https://cosys-lab.github.io/Cosys-AirSim/settings/",
+  "SettingsVersion": 2.0,
+  "SimMode": "Multirotor",
+  "PawnPaths": {
+    "M300": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn.BP_FlyingPawn_C'"},
+    "M4T": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_M4T.BP_FlyingPawn_M4T_C'"},
+    "PHANTOM3": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_P3.BP_FlyingPawn_P3_C'"},
+    "LX7": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_LX7.BP_FlyingPawn_LX7_C'"},
+    "Balloon": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_Balloon.BP_FlyingPawn_Balloon_C'"}
+  },
+  "ClockType": "ScalableClock",
+  "ClockSpeed": 1,
+  "Vehicles": {
+    "Copter": {
+      "VehicleType": "ArduCopter",
+      "UseSerial": false,
+      "LocalHostIp": "127.0.0.1",
+      "UdpIp": "127.0.0.1",
+      "UdpPort": 9003,
+      "ControlPort": 9002,
+      "AutoCreate": true,
+      "PawnPath": "M4T",
+      "X": 0, "Y": 0, "Z": -0.1,
+      "Sensors": {
+        "Imu": {
+          "SensorType": 2,
+          "Enabled": true
+        },
+        "Gps": {
+          "SensorType": 3,
+          "Enabled": true
+        }  
+      },
+      "Cameras": {
+        "0": {
+          "CaptureSettings": [
+      	    {
+              "ImageType": 0,
+              "Width": 640,
+              "Height": 640,
+              "FOV_Degrees": 30,
+              "ProjectionMode": ""
+            }
+          ],
+          "Gimbal": {
+            "Stabilization": 1.0,
+            "Pitch": 0, "Roll": 0
+          },
+          "X": 0.3, "Y": 0, "Z": -0.1,
+          "UnrealEngine": {
+            "PixelFormatOverride": [
+              {
+                "ImageType": 0,
+                "PixelFormat": 0
+              }
+            ]
+          }
+        }
+      }
+    },
+    "TargetDrone": {
+      "VehicleType": "SimpleFlight",
+      "DefaultVehicleState": "Disarmed",
+      "X": 8, "Y": 0, "Z": -0.1,
+      "PawnPath": "Balloon"
+    }
+  },
+  "SubWindows": [
+    {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": true}
+  ]
+}
