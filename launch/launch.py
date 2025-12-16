@@ -46,7 +46,7 @@ def generate_launch_description():
     
     declare_yolo_conf_threshold_arg = DeclareLaunchArgument(
         'yolo_conf_threshold',
-        default_value='0.2',
+        default_value='0.3',
         description='Confidence threshold for YOLO detection.'
     )
     
@@ -93,10 +93,10 @@ def generate_launch_description():
             'pytracking_name': LaunchConfiguration('pytracking_name'),
             'pytracking_param': LaunchConfiguration('pytracking_param'),
             'yolo_nms_threshold': 0.4,
-            'yolo_interval': 5,
+            'yolo_interval': 3,
             'iou_reset_threshold': 0.3,
             'iou_calibrate_threshold': 0.6,
-            'lost_max_count': 10000,
+            'lost_max_count': 30,
         }]
     )
 

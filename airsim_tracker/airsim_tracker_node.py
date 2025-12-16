@@ -71,6 +71,7 @@ except Exception as e:
 shared_data = {
     "frame_to_process": None,
     "new_detections": None,
+    "roi_info": None,  # 新增：ROI信息 (x, y, w, h, scale_factor)
     "process_new_frame": False,
     "detection_ready": False,
     "idle": True,
@@ -261,7 +262,32 @@ def iou(boxA, boxB):
     denominator = float(boxAArea + boxBArea - interArea)
     return interArea / denominator if denominator != 0 else 0.0
 
-def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id):
+def create_overlapping_tiles(img, overlap_ratio=0.2):
+    """将图像切分成4个有重叠的区域
+    Args:
+        img: 输入图像
+        overlap_ratio: 重叠比例 (默认0.2即20%)
+    Returns:
+        tiles: [(tile_img, x_offset, y_offset), ...]
+    """
+    h, w = img.shape[:2]
+    tile_h, tile_w = h // 2, w // 2
+    overlap_h = int(tile_h * overlap_ratio)
+    overlap_w = int(tile_w * overlap_ratio)
+    
+    tiles = []
+    # 左上
+    tiles.append((img[0:tile_h+overlap_h, 0:tile_w+overlap_w], 0, 0))
+    # 右上
+    tiles.append((img[0:tile_h+overlap_h, tile_w-overlap_w:w], tile_w-overlap_w, 0))
+    # 左下
+    tiles.append((img[tile_h-overlap_h:h, 0:tile_w+overlap_w], 0, tile_h-overlap_h))
+    # 右下
+    tiles.append((img[tile_h-overlap_h:h, tile_w-overlap_w:w], tile_w-overlap_w, tile_h-overlap_h))
+    
+    return tiles
+
+def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_area_ratio=0.8):
     """运行TensorRT推理的工作线程"""
     cuda.init()
     device = cuda.Device(0)
@@ -315,60 +341,146 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id):
             normalized_img = chw_img.astype(np.float32) / 255.0
             return np.expand_dims(normalized_img, axis=0), (scale, (dw, dh))
 
-        def postprocess_output(output, scale_info):
+        def postprocess_output(output, scale_info, img_area=None, offset=(0, 0)):
+            """后处理输出，返回框、类别ID和置信度
+            Args:
+                img_area: 推理图像面积，用于过滤过大的框
+                offset: 图像偏移量(x, y)，用于切分图像的坐标映射
+            """
             scale, (dw, dh) = scale_info
             output = output.transpose(0, 2, 1)[0]
             scores = np.max(output[:, 4:], axis=1)
-            print(scores)
             mask = scores >= conf_thresh
             filtered_output = output[mask]
             filtered_scores = scores[mask]
             class_ids = np.argmax(filtered_output[:, 4:], axis=1)
             cx, cy, w, h = filtered_output[:, :4].T
-            x1 = ((cx - dw - w / 2) / scale).astype(int)
-            y1 = ((cy - dh - h / 2) / scale).astype(int)
-            x2 = ((cx - dw + w / 2) / scale).astype(int)
-            y2 = ((cy - dh + h / 2) / scale).astype(int)
+            x1 = ((cx - dw - w / 2) / scale).astype(int) + offset[0]
+            y1 = ((cy - dh - h / 2) / scale).astype(int) + offset[1]
+            x2 = ((cx - dw + w / 2) / scale).astype(int) + offset[0]
+            y2 = ((cy - dh + h / 2) / scale).astype(int) + offset[1]
             boxes = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
-            indices = cv2.dnn.NMSBoxes(boxes, filtered_scores, conf_thresh, nms_thresh)
-            final_boxes, final_class_ids = [], []
+            
+            # 过滤掉过大的框（如果提供了img_area）
+            if img_area is not None:
+                valid_mask = [boxes[i][2] / img_area[0] <= max_box_area_ratio and boxes[i][3] / img_area[1] <= max_box_area_ratio
+                              for i in range(len(boxes))]
+                boxes = [b for i, b in enumerate(boxes) if valid_mask[i]]
+                filtered_scores = filtered_scores[valid_mask]
+                class_ids = class_ids[valid_mask]
+            
+            if len(boxes) == 0:
+                return [], [], []
+            
+            indices = cv2.dnn.NMSBoxes(boxes, filtered_scores.tolist(), conf_thresh, nms_thresh)
+            final_boxes, final_class_ids, final_scores = [], [], []
             if len(indices) > 0:
                 for i in indices.flatten():
                     final_boxes.append(boxes[i])
                     final_class_ids.append(class_ids[i])
-            return final_boxes, final_class_ids
+                    final_scores.append(float(filtered_scores[i]))
+            return final_boxes, final_class_ids, final_scores
+        
+        def detect_on_image(img, offset=(0, 0)):
+            """在图像上执行检测（前处理->推理->后处理）
+            Args:
+                img: 输入图像
+                offset: 图像偏移量(x, y)，用于切分图像的坐标映射
+            Returns:
+                (boxes, class_ids, scores): 检测结果
+            """
+            img_h, img_w = img.shape[:2]
+            img_area = (img_w, img_h)
+            
+            input_tensor, scale_info = preprocess_image(img, input_shape)
+            np.copyto(h_input, input_tensor.ravel())
+            cuda.memcpy_htod_async(d_input, h_input, stream)
+            context.set_tensor_address(input_name, int(d_input))
+            context.set_tensor_address(output_name, int(d_output))
+            context.execute_async_v3(stream_handle=stream.handle)
+            cuda.memcpy_dtoh_async(h_output, d_output, stream)
+            stream.synchronize()
+            output_np = h_output.reshape(output_shape)
+            
+            return postprocess_output(output_np, scale_info, img_area, offset)
 
         while not shared_data["exit_event"].is_set():
             process_flag = False
             local_frame = None
+            local_roi_info = None
             with shared_data["lock"]:
                 if shared_data["process_new_frame"]:
                     process_flag, local_frame = True, shared_data["frame_to_process"]
+                    local_roi_info = shared_data["roi_info"]
                     shared_data["idle"] = False
                     shared_data["process_new_frame"] = False
             
+            # print(f"TensorRT worker process_flag: {process_flag}, frame available: {local_frame is not None}, roi_info: {local_roi_info}")
             if process_flag and local_frame is not None:
-                # cv2.imshow("local_frame", local_frame)
-                # cv2.waitKey(1)
                 t0 = time.perf_counter()
-                input_tensor, scale_info = preprocess_image(local_frame, input_shape)
-                np.copyto(h_input, input_tensor.ravel())
-                cuda.memcpy_htod_async(d_input, h_input, stream)
-                context.set_tensor_address(input_name, int(d_input))
-                context.set_tensor_address(output_name, int(d_output))
-                context.execute_async_v3(stream_handle=stream.handle)
-                cuda.memcpy_dtoh_async(h_output, d_output, stream)
-                stream.synchronize()
-                output_np = h_output.reshape(output_shape)
-                all_boxes, all_class_ids = postprocess_output(output_np, scale_info)
-                target_detections = [box for box, cid in zip(all_boxes, all_class_ids) if cid >= target_class_id]
-                print(f"Detections: {all_boxes}, Target Detections: {target_detections}")
+                
+                all_target_boxes = []
+                all_target_scores = []
+                
+                # 如果有ROI信息，先检测ROI区域
+                if local_roi_info is not None:
+                    roi_x, roi_y, roi_w, roi_h = local_roi_info
+                    roi_frame = local_frame[roi_y:roi_y+roi_h, roi_x:roi_x+roi_w]
+                    
+                    roi_boxes, roi_class_ids, roi_scores = detect_on_image(
+                        roi_frame, offset=(roi_x, roi_y))
+                    
+                    for box, cid, score in zip(roi_boxes, roi_class_ids, roi_scores):
+                        if cid >= target_class_id:
+                            all_target_boxes.append(box)
+                            all_target_scores.append(score)
+                    
+                    print(f"ROI Detections: {len(all_target_boxes)} targets found")
+                else:
+                    # 如果ROI检测失败或没有ROI，进行全图/切分检测
+                    if len(all_target_boxes) == 0:
+                        # 先尝试全图检测
+                        full_boxes, full_class_ids, full_scores = detect_on_image(local_frame)
+                        
+                        for box, cid, score in zip(full_boxes, full_class_ids, full_scores):
+                            if cid >= target_class_id:
+                                all_target_boxes.append(box)
+                                all_target_scores.append(score)
+                        
+                        print(f"Full-frame Detections: {len(all_target_boxes)} targets found")
+                        
+                        # 如果全图检测失败，切分图像检测
+                        if len(all_target_boxes) == 0:
+                            tiles = create_overlapping_tiles(local_frame, overlap_ratio=0.2)
+                            for tile_img, offset_x, offset_y in tiles:
+                                tile_boxes, tile_class_ids, tile_scores = detect_on_image(
+                                    tile_img, offset=(offset_x, offset_y))
+                                
+                                for box, cid, score in zip(tile_boxes, tile_class_ids, tile_scores):
+                                    if cid >= target_class_id:
+                                        all_target_boxes.append(box)
+                                        all_target_scores.append(score)
+                                if len(all_target_boxes) > 0:
+                                    break  # 一旦找到目标就停止切分检测
+                            
+                            print(f"Tiled Detections: {len(all_target_boxes)} targets found")
+                
+                # 选择置信度最高的检测结果
+                best_box = None
+                best_score = 0.0
+                if len(all_target_boxes) > 0:
+                    best_idx = np.argmax(all_target_scores)
+                    best_box = all_target_boxes[best_idx]
+                    best_score = all_target_scores[best_idx]
+                    print(f"Best detection: {best_box} with score {best_score:.3f}")
+                
                 t1 = time.perf_counter()
                 print(f"YOLO processed in {(t1 - t0)*1000:.2f} ms")
                 
                 with shared_data["lock"]:
-                    shared_data["new_detections"] = target_detections if target_detections else None
+                    shared_data["new_detections"] = [best_box] if best_box else None
                     shared_data["detection_ready"] = True
+                    shared_data["roi_info"] = None  # 清除ROI信息
                     shared_data["idle"] = True
             else:
                 time.sleep(0.001)
@@ -397,6 +509,12 @@ class AirSimTrackerNode(Node):
         self.declare_parameter('pytracking_param', 'dimp18')  # PyTracking parameter file
         self.declare_parameter('nanotrack_backbone', 'nanotrack_backbone_fp32.engine')  # NanoTrack backbone engine
         self.declare_parameter('nanotrack_head', 'nanotrack_head_fp32.engine')  # NanoTrack head engine
+        
+        # --- 新增检测增强参数 ---
+        self.declare_parameter('roi_scale_factor', 2.0)  # ROI区域扩展倍数
+        self.declare_parameter('max_box_area_ratio', 0.8)  # 最大检测框面积比例
+        self.declare_parameter('max_position_jump', 150.0)  # 最大位置跳变（像素）
+        self.declare_parameter('max_size_jump_ratio', 2.0)  # 最大尺寸跳变比例
 
         # --- 获取参数 ---
         self.TRT_ENGINE_PATH = self.get_parameter('trt_engine_path').get_parameter_value().string_value
@@ -416,6 +534,12 @@ class AirSimTrackerNode(Node):
         self.NANOTRACK_BACKBONE = self.get_parameter('nanotrack_backbone').get_parameter_value().string_value
         self.NANOTRACK_HEAD = self.get_parameter('nanotrack_head').get_parameter_value().string_value
         
+        # --- 获取检测增强参数 ---
+        self.ROI_SCALE_FACTOR = self.get_parameter('roi_scale_factor').get_parameter_value().double_value
+        self.MAX_BOX_AREA_RATIO = self.get_parameter('max_box_area_ratio').get_parameter_value().double_value
+        self.MAX_POSITION_JUMP = self.get_parameter('max_position_jump').get_parameter_value().double_value
+        self.MAX_SIZE_JUMP_RATIO = self.get_parameter('max_size_jump_ratio').get_parameter_value().double_value
+        
         # --- ROS2 发布者和工具 ---
         self.image_publisher = self.create_publisher(Image, '/airsim/image_raw', 10)
         self.detection_publisher = self.create_publisher(Detection2D, '/fpv/target_bbox', 10)
@@ -432,13 +556,16 @@ class AirSimTrackerNode(Node):
         self.kf = KalmanFilter()
         self.tracker_initialized = False
         self.display_box = None
+        self.previous_box = None  # 用于跳变检测
         self.frame_count = 0
         self.yolo_lost = 0
+        self.input_shape = (1, 3, 640, 640)  # 默认YOLO输入尺寸，需根据实际模型调整
 
         # --- 启动 TensorRT 工作线程 ---
         self.trt_thread = threading.Thread(
             target=trt_worker,
-            args=(self.TRT_ENGINE_PATH, self.YOLO_CONF_THRESHOLD, self.YOLO_NMS_THRESHOLD, self.TARGET_CLASS_ID),
+            args=(self.TRT_ENGINE_PATH, self.YOLO_CONF_THRESHOLD, self.YOLO_NMS_THRESHOLD, 
+                  self.TARGET_CLASS_ID, self.MAX_BOX_AREA_RATIO),
             daemon=True
         )
         self.trt_thread.start()
@@ -464,6 +591,76 @@ class AirSimTrackerNode(Node):
             img_bgr = cv2.cvtColor(img_mono, cv2.COLOR_GRAY2BGR)
             return img_bgr
         return None
+    
+    def calculate_roi(self, box, img_shape, scale_factor=2.0, min_size=None):
+        """计算ROI区域
+        Args:
+            box: (x, y, w, h)
+            img_shape: (height, width)
+            scale_factor: ROI扩展倍数
+            min_size: 最小ROI尺寸 (min_w, min_h)
+        Returns:
+            (roi_x, roi_y, roi_w, roi_h)
+        """
+        x, y, w, h = box
+        img_h, img_w = img_shape[:2]
+        
+        # 计算中心点
+        cx, cy = x + w / 2, y + h / 2
+        
+        # 扩展ROI
+        roi_w = int(w * scale_factor)
+        roi_h = int(h * scale_factor)
+        
+        # 确保ROI不小于最小尺寸
+        if min_size is not None:
+            min_w, min_h = min_size
+            roi_w = max(roi_w, min_w)
+            roi_h = max(roi_h, min_h)
+        
+        # 计算ROI左上角坐标
+        roi_x = int(cx - roi_w / 2)
+        roi_y = int(cy - roi_h / 2)
+        
+        # 确保ROI在图像范围内
+        roi_x = max(0, min(roi_x, img_w - roi_w))
+        roi_y = max(0, min(roi_y, img_h - roi_h))
+        roi_w = min(roi_w, img_w - roi_x)
+        roi_h = min(roi_h, img_h - roi_y)
+        
+        return (roi_x, roi_y, roi_w, roi_h)
+    
+    def is_box_jump(self, prev_box, curr_box, max_pos_jump, max_size_ratio):
+        """检测边界框是否发生跳变
+        Args:
+            prev_box: 前一帧的框 (x, y, w, h)
+            curr_box: 当前帧的框 (x, y, w, h)
+            max_pos_jump: 最大位置跳变（像素）
+            max_size_ratio: 最大尺寸跳变比例
+        Returns:
+            True if jump detected
+        """
+        if prev_box is None or curr_box is None:
+            return False
+        
+        prev_x, prev_y, prev_w, prev_h = prev_box
+        curr_x, curr_y, curr_w, curr_h = curr_box
+        
+        # 计算中心点距离
+        prev_cx, prev_cy = prev_x + prev_w / 2, prev_y + prev_h / 2
+        curr_cx, curr_cy = curr_x + curr_w / 2, curr_y + curr_h / 2
+        distance = np.sqrt((curr_cx - prev_cx)**2 + (curr_cy - prev_cy)**2)
+        
+        # 计算尺寸变化比例
+        size_ratio_w = curr_w / prev_w if prev_w > 0 else 1.0
+        size_ratio_h = curr_h / prev_h if prev_h > 0 else 1.0
+        
+        # 检测跳变
+        pos_jump = distance > max_pos_jump
+        size_jump = (size_ratio_w > max_size_ratio or size_ratio_w < 1.0/max_size_ratio or
+                     size_ratio_h > max_size_ratio or size_ratio_h < 1.0/max_size_ratio)
+        
+        return pos_jump or size_jump
 
     def process(self):
         # Initialize CUDA context for this thread if using NanoTrack
@@ -501,7 +698,6 @@ class AirSimTrackerNode(Node):
         _, _, yaw_rad = airsim.quaternion_to_euler_angles(pose.orientation)
         camera_orientation = airsim.euler_to_quaternion(0, 0, yaw_rad)  # 保持水平，只使用偏航角
         # camera_orientation = airsim.euler_to_quaternion(-roll_rad, -pitch_rad, 0)  # 保持水平，只使用偏航角
-        # delta = airsim.Vector3r(-0.7, 0, -0.45)  # 相对于无人机位置的偏移
         delta = airsim.Vector3r(0.3, 0.0, -0.45)  # 相对于无人机位置的偏移
         self.client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
         
@@ -510,12 +706,13 @@ class AirSimTrackerNode(Node):
         self.frame_count += 1
         processed_frame = frame.copy()
         print(f'self.tracker_initialized {self.tracker_initialized}')
-        # 1. 如果追踪器未初始化，则进行目标检测
+        # 1. 如果追踪器未初始化，则进行目标检测（全图->切分）
         if not self.tracker_initialized:
             display_info, color = "Detecting...", (255, 255, 0)
             with shared_data["lock"]:
                 if not shared_data["process_new_frame"]:
                     shared_data["frame_to_process"] = processed_frame.copy()
+                    shared_data["roi_info"] = None  # 不使用ROI
                     shared_data["process_new_frame"] = True
 
             with shared_data["lock"]:
@@ -536,6 +733,7 @@ class AirSimTrackerNode(Node):
                     if self.tracker.initialize(processed_frame, yolo_box):
                         self.kf.initialize(yolo_box)
                         self.display_box = tuple(yolo_box)
+                        self.previous_box = self.display_box
                         self.tracker_initialized = True
                         self.yolo_lost = 0
                         self.get_logger().info(f"Tracker initialized with {self.tracker.tracker_type} at: {yolo_box}")
@@ -543,25 +741,42 @@ class AirSimTrackerNode(Node):
                         self.get_logger().error(f"Failed to initialize {self.tracker.tracker_type} tracker")
                         self.tracker = None
         
-        # 2. 如果追踪器已初始化，则进行追踪
+        # 2. 如果追踪器已初始化，则进行追踪（ROI优先）
         else:
             self.display_box = self.kf.predict()
             if self.tracker is not None:
                 ok, tracker_box = self.tracker.update(processed_frame)
 
                 if ok and tracker_box is not None:
-                    self.kf.correct(tuple(map(int, tracker_box)))
+                    # 检测跳变
+                    tracker_box_tuple = tuple(map(int, tracker_box))
+                    if self.is_box_jump(self.previous_box, tracker_box_tuple, 
+                                       self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO):
+                        self.get_logger().warn("Box jump detected! Re-initializing...")
+                        self.tracker_initialized = False
+                        self.display_box = None
+                        self.previous_box = None
+                        return
+                    
+                    self.kf.correct(tracker_box_tuple)
+                    self.previous_box = tracker_box_tuple
                     display_info, color = f"Tracking ({self.tracker.tracker_type})", (0, 255, 0)
                 else:
                     display_info, color = "Predicting", (0, 165, 255)
             else:
                 display_info, color = "No Tracker", (255, 0, 0)
 
-            # 定期运行YOLO进行校准或重置
+            # 定期运行YOLO进行校准或重置（ROI优先）
             if self.frame_count % self.YOLO_INTERVAL == 0:
                 with shared_data["lock"]:
                     if not shared_data["process_new_frame"]:
+                        # 计算ROI区域
+                        min_size = (self.input_shape[3] // 2, self.input_shape[2] // 2)  # 最小为模型输入的一半
+                        roi = self.calculate_roi(self.display_box, frame.shape, 
+                                                self.ROI_SCALE_FACTOR, min_size)
+                        
                         shared_data["frame_to_process"] = processed_frame.copy()
+                        shared_data["roi_info"] = roi
                         shared_data["process_new_frame"] = True
             
             # 检查YOLO检测结果
@@ -573,15 +788,13 @@ class AirSimTrackerNode(Node):
 
             if yolo_detections:
                 self.yolo_lost = 0
-                best_match_box, max_iou = None, -1
-                for det_box in yolo_detections:
-                    current_iou = iou(self.display_box, det_box)
-                    if current_iou > max_iou:
-                        max_iou, best_match_box = current_iou, det_box
+                best_match_box = yolo_detections[0]  # 已经是最高置信度的结果
                 
                 if best_match_box:
+                    current_iou = iou(self.display_box, best_match_box)
+                    
                     # 如果追踪器丢失或IOU太低，用YOLO结果重置追踪器
-                    if not ok or max_iou < self.IOU_RESET_THRESHOLD:
+                    if not ok or current_iou < self.IOU_RESET_THRESHOLD:
                         # 重新创建追踪器
                         self.tracker = TrackerWrapper(
                             tracker_type=self.TRACKER_TYPE,
@@ -593,12 +806,14 @@ class AirSimTrackerNode(Node):
                         if self.tracker.initialize(frame, best_match_box):
                             self.kf.initialize(best_match_box)
                             self.display_box = tuple(best_match_box)
+                            self.previous_box = self.display_box
                             display_info, color = f"Re-initialized ({self.tracker.tracker_type})", (0, 255, 255)
                         else:
                             self.get_logger().error("Failed to re-initialize tracker")
                     # 如果IOU足够高，用YOLO结果校准卡尔曼滤波器
-                    elif max_iou > self.IOU_CALIBRATE_THRESHOLD:
+                    elif current_iou > self.IOU_CALIBRATE_THRESHOLD:
                         self.kf.correct(best_match_box)
+                        self.previous_box = tuple(best_match_box)
                         display_info, color = "Calibrated", (255, 0, 255)
             else: # 如果YOLO没有检测到目标
                 self.yolo_lost += 1
