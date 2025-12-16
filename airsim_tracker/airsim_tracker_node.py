@@ -827,7 +827,8 @@ class AirSimTrackerNode(Node):
         # 3. 绘制信息并发布
         if self.display_box:
             cv2.rectangle(processed_frame, self.display_box, color, 2, 1)
-            self.publish_detections(self.display_box, frame.shape[1], frame.shape[0])
+        
+        self.publish_detections(self.display_box)
 
         cv2.putText(processed_frame, display_info, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
         
@@ -843,7 +844,7 @@ class AirSimTrackerNode(Node):
                 # self.destroy_node()
                 # rclpy.shutdown()
 
-    def publish_detections(self, box, img_width, img_height):
+    def publish_detections(self, box):
         """发布检测到的边界框"""
         # detection_array = Detection2DArray()
         # detection_array.header.stamp = self.get_clock().now().to_msg()
@@ -851,16 +852,19 @@ class AirSimTrackerNode(Node):
 
         detection = Detection2D()
         detection.header.stamp = self.get_clock().now().to_msg()
-        detection.header.frame_id = "camera_frame"  # 或者其他合适的frame id
-        x, y, w, h = box
-        
-        # 填充 BoundingBox2D
-        bbox = BoundingBox2D()
-        bbox.center.position.x = float(x + w / 2)
-        bbox.center.position.y = float(y + h / 2)
-        bbox.size_x = float(w)
-        bbox.size_y = float(h)
-        detection.bbox = bbox
+        if (box is None):
+            detection.header.frame_id = ""
+        else:
+            detection.header.frame_id = "camera_frame"  # 或者其他合适的frame id
+            x, y, w, h = box
+            
+            # 填充 BoundingBox2D
+            bbox = BoundingBox2D()
+            bbox.center.position.x = float(x + w / 2)
+            bbox.center.position.y = float(y + h / 2)
+            bbox.size_x = float(w)
+            bbox.size_y = float(h)
+            detection.bbox = bbox
 
         # 填充类别和分数（这里是示例）
         # hypothesis = ObjectHypothesisWithPose()
