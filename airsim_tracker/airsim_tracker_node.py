@@ -10,6 +10,8 @@ import os
 import sys
 from collections import OrderedDict
 
+TrackerState = ['Detecting...', 'Target Found', 'Tracking...', 'Target Lost']
+
 # Add pytracking to path
 current_dir = os.path.dirname(__file__)
 pytracking_path = os.path.join(current_dir)  # pytracking is in the same directory
@@ -22,6 +24,9 @@ from nanotrack import NanoTracker_trt
 # ROS2 Imports
 import rclpy
 from rclpy.node import Node
+from std_msgs.msg import Int8
+from std_msgs.msg import Header
+from mavros_msgs.msg import StatusText
 from sensor_msgs.msg import Image
 from vision_msgs.msg import Detection2D, Detection2DArray, BoundingBox2D, ObjectHypothesisWithPose
 from cv_bridge import CvBridge
@@ -541,44 +546,72 @@ class AirSimTrackerNode(Node):
         self.MAX_SIZE_JUMP_RATIO = self.get_parameter('max_size_jump_ratio').get_parameter_value().double_value
         
         # --- ROS2 发布者和工具 ---
+        self.tracker_trigger_sub = self.create_subscription(Header, '/fpv/tracker_trigger', self.tracker_trigger_callback, 10)
         self.image_publisher = self.create_publisher(Image, '/airsim/image_raw', 10)
         self.detection_publisher = self.create_publisher(Detection2D, '/fpv/target_bbox', 10)
+        self.status_text_publisher = self.create_publisher(StatusText, '/mavros/statustext/send', 10)
+        self.tracker_state_publisher = self.create_publisher(Int8, '/fpv/tracker_state', 10)
         self.bridge = CvBridge()
 
-        # --- 连接到 AirSim ---
-        # self.client = airsim.MultirotorClient()
-        # self.client.confirmConnection()
-        # self.get_logger().info("Successfully connected to AirSim.")
-        # self.image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
-
-        # --- 初始化追踪器和状态变量 ---
-        self.tracker = None
-        self.kf = KalmanFilter()
-        self.tracker_initialized = False
-        self.display_box = None
-        self.previous_box = None  # 用于跳变检测
-        self.frame_count = 0
-        self.yolo_lost = 0
         self.input_shape = (1, 3, 640, 640)  # 默认YOLO输入尺寸，需根据实际模型调整
 
-        # --- 启动 TensorRT 工作线程 ---
-        self.trt_thread = threading.Thread(
-            target=trt_worker,
-            args=(self.TRT_ENGINE_PATH, self.YOLO_CONF_THRESHOLD, self.YOLO_NMS_THRESHOLD, 
-                  self.TARGET_CLASS_ID, self.MAX_BOX_AREA_RATIO),
-            daemon=True
-        )
-        self.trt_thread.start()
-
-        # --- 主处理循环的计时器 ---
-        # self.timer = self.create_timer(1.0 / 30.0, self.process_frame_callback) # 30 FPS
-        self.work_thread = threading.Thread(target=self.process, daemon=True)
-        self.work_thread.start()
+        self.running = False
+        self.client = None
+        self.image_request = None
         
         # --- 日志追踪器信息 ---
         self.get_logger().info(f"Using tracker type: {self.TRACKER_TYPE}")
         if self.TRACKER_TYPE == 'pytracking':
             self.get_logger().info(f"PyTracking config: {self.PYTRACKING_NAME}_{self.PYTRACKING_PARAM}")
+    
+    def tracker_trigger_callback(self, msg):
+        """接收追踪器触发信号的回调函数"""
+        if msg.frame_id == "OFF" and self.running:
+            shared_data["exit_event"].set()
+            self.work_thread.join()        
+            self.trt_thread.join()
+            shared_data["exit_event"].clear()
+            self.running = False
+            self.status_text_publisher.publish(StatusText(
+                severity=StatusText.WARNING,
+                text="Tracker Stopped."
+            ))
+            return
+        if msg.frame_id == "ON" and not self.running:
+            with shared_data["lock"]:
+                shared_data["frame_to_process"] = None
+                shared_data["new_detections"] = None
+                shared_data["roi_info"] = None
+                shared_data["process_new_frame"] = False
+                shared_data["detection_ready"] = False
+                shared_data["idle"] = True
+            # --- 初始化追踪器和状态变量 ---
+            self.last_status_text_index = -1
+            self.tracker = None
+            self.kf = KalmanFilter()
+            self.tracker_initialized = False
+            self.display_box = None
+            self.previous_box = None  # 用于跳变检测
+            self.frame_count = 0
+            self.yolo_lost = 0
+
+            # --- 启动 TensorRT 工作线程 ---
+            self.trt_thread = threading.Thread(
+                target=trt_worker,
+                args=(self.TRT_ENGINE_PATH, self.YOLO_CONF_THRESHOLD, self.YOLO_NMS_THRESHOLD, 
+                    self.TARGET_CLASS_ID, self.MAX_BOX_AREA_RATIO),
+                daemon=True
+            )
+            self.trt_thread.start()
+
+            # --- 主处理循环的计时器 ---
+            self.work_thread = threading.Thread(target=self.process, daemon=True)
+            self.work_thread.start()
+            self.running = True
+            self.status_text_publisher.publish(StatusText(
+                severity=StatusText.WARNING,
+                text="Tracker Started"
+            ))
 
     def read_image_from_airsim(self):
         """从AirSim读取一帧图像"""
@@ -671,14 +704,19 @@ class AirSimTrackerNode(Node):
             print("CUDA context initialized for process thread")
         
         try:
-            self.client = airsim.MultirotorClient()
-            self.client.confirmConnection()
-            self.get_logger().info("Successfully connected to AirSim.")
-            self.image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
+            if self.client is None:
+                self.client = airsim.MultirotorClient()
+                self.client.confirmConnection()
+                self.get_logger().info("Successfully connected to AirSim.")
+                self.image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
             while not shared_data["exit_event"].is_set():
                 self.process_frame_callback()
-            cv2.destroyAllWindows()
+                time.sleep(0.001)
         finally:
+            del self.client
+            self.client = None
+            del self.image_request
+            self.image_request = None
             # Clean up CUDA context
             if self.TRACKER_TYPE == 'nanotrack' and hasattr(self, 'cuda_ctx'):
                 self.cuda_ctx.pop()
@@ -700,15 +738,15 @@ class AirSimTrackerNode(Node):
         # camera_orientation = airsim.euler_to_quaternion(-roll_rad, -pitch_rad, 0)  # 保持水平，只使用偏航角
         delta = airsim.Vector3r(0.3, 0.0, -0.45)  # 相对于无人机位置的偏移
         self.client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
-        
         t0 = time.perf_counter()
-
+        status_text_index = -1 # Unknown
         self.frame_count += 1
         processed_frame = frame.copy()
         print(f'self.tracker_initialized {self.tracker_initialized}')
         # 1. 如果追踪器未初始化，则进行目标检测（全图->切分）
         if not self.tracker_initialized:
             display_info, color = "Detecting...", (255, 255, 0)
+            status_text_index = 0 # Detecting
             with shared_data["lock"]:
                 if not shared_data["process_new_frame"]:
                     shared_data["frame_to_process"] = processed_frame.copy()
@@ -737,10 +775,10 @@ class AirSimTrackerNode(Node):
                         self.tracker_initialized = True
                         self.yolo_lost = 0
                         self.get_logger().info(f"Tracker initialized with {self.tracker.tracker_type} at: {yolo_box}")
+                        status_text_index = 1 # Target found
                     else:
                         self.get_logger().error(f"Failed to initialize {self.tracker.tracker_type} tracker")
                         self.tracker = None
-        
         # 2. 如果追踪器已初始化，则进行追踪（ROI优先）
         else:
             self.display_box = self.kf.predict()
@@ -763,6 +801,7 @@ class AirSimTrackerNode(Node):
                     display_info, color = f"Tracking ({self.tracker.tracker_type})", (0, 255, 0)
                 else:
                     display_info, color = "Predicting", (0, 165, 255)
+                status_text_index = 2 # Tracking
             else:
                 display_info, color = "No Tracker", (255, 0, 0)
 
@@ -821,7 +860,7 @@ class AirSimTrackerNode(Node):
                     self.tracker_initialized = False
                     self.display_box = None
                     self.get_logger().warn("Target lost. Re-initializing detection.")
-
+                    status_text_index = 3 # Target lost
         t1 = time.perf_counter()
         print(f"Frame processed in {(t1 - t0)*1000:.2f} ms")
         # 3. 绘制信息并发布
@@ -830,19 +869,19 @@ class AirSimTrackerNode(Node):
         
         self.publish_detections(self.display_box)
 
+        if self.last_status_text_index != status_text_index and status_text_index >= 0:
+            status_msg = StatusText()
+            status_msg.severity = StatusText.INFO
+            status_msg.text = f"Tracker: {TrackerState[status_text_index]}"
+            self.tracker_state_publisher.publish(Int8(data=status_text_index))
+            self.status_text_publisher.publish(status_msg)
+            self.last_status_text_index = status_text_index
+
         cv2.putText(processed_frame, display_info, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
         
         # 发布图像消息
         print('Publishing image frame...')
-        self.image_publisher.publish(self.bridge.cv2_to_imgmsg(processed_frame, "bgr8"))
-
-        # (可选) 显示本地视频窗口
-        if self.SHOW_VIDEO:
-            cv2.imshow("AirSim ROS2 Tracker", processed_frame)
-            if cv2.waitKey(1) & 0xFF == 27: # 按ESC键退出
-                pass
-                # self.destroy_node()
-                # rclpy.shutdown()
+        self.image_publisher.publish(self.bridge.cv2_to_imgmsg(processed_frame, "bgr8"))   
 
     def publish_detections(self, box):
         """发布检测到的边界框"""
@@ -883,7 +922,6 @@ class AirSimTrackerNode(Node):
         shared_data["exit_event"].set()
         self.work_thread.join()        
         self.trt_thread.join()
-        # cv2.destroyAllWindows()
         super().destroy_node()
 
 

@@ -309,7 +309,7 @@ class AirSimTrackerNode(Node):
         self.intercept_distance = self.get_parameter('intercept_distance').get_parameter_value().double_value
 
         self.create_subscription(Odometry, '/fpv/odom', self.odometry_callback, rclpy.qos.QoSProfile(depth=1, reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT))
-        self.mission_complete_pub = self.create_publisher(Bool, '/fpv/mission_complete', rclpy.qos.qos_profile_system_default)
+        # self.mission_complete_pub = self.create_publisher(Bool, '/fpv/mission_complete', rclpy.qos.qos_profile_system_default)
         self.detection_pub = self.create_publisher(Detection2D, '/fpv/target_bbox', rclpy.qos.QoSProfile(depth=10, reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT))
         self.bridge = CvBridge()
 
@@ -409,7 +409,7 @@ class AirSimTrackerNode(Node):
         distance = np.linalg.norm(self.current_pos - self.target_pos)
         if distance < self.intercept_distance:
             self.get_logger().info(f"Drone intercepted with final distance {distance} m. Mission complete!")
-            self.mission_complete_pub.publish(Bool(data=True))
+            # self.mission_complete_pub.publish(Bool(data=True))
 
 
     def process(self):
