@@ -489,8 +489,22 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                     shared_data["idle"] = True
             else:
                 time.sleep(0.001)
+    except Exception as e:
+        print(f"Exception in TensorRT worker thread: {e}")
+        import traceback
+        traceback.print_exc()
+        # 确保在异常情况下也重置共享状态，避免主线程死锁等待
+        with shared_data["lock"]:
+            shared_data["idle"] = True
+            shared_data["process_new_frame"] = False
+            shared_data["detection_ready"] = True  # 标记完成以避免主线程无限等待
+            shared_data["new_detections"] = None
+            shared_data["roi_info"] = None  # 清除ROI信息
     finally:
-        ctx.pop()
+        try:
+            ctx.pop()
+        except Exception as ctx_err:
+            print(f"Error popping CUDA context: {ctx_err}")
         print("TensorRT worker thread finished.")
 
 class AirSimTrackerNode(Node):
@@ -578,6 +592,10 @@ class AirSimTrackerNode(Node):
             ))
             return
         if msg.frame_id == "ON" and not self.running:
+            # 确保 exit_event 在启动新线程前已清除
+            shared_data["exit_event"].clear()
+            
+            # 使用锁完全重置共享数据状态
             with shared_data["lock"]:
                 shared_data["frame_to_process"] = None
                 shared_data["new_detections"] = None
