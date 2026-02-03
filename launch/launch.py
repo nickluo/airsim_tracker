@@ -15,8 +15,8 @@ def generate_launch_description():
     # 构建模型文件的默认路径
     default_engine_path = os.path.join(pkg_share_path, 'models', 'balloon_int8.engine')
 
-    default_nanotrack_backbone_path = os.path.join(pkg_share_path, 'models', 'nanotrack_backbone_fp32.engine')
-    default_nanotrack_head_path = os.path.join(pkg_share_path, 'models', 'nanotrack_head_fp32.engine')
+    default_nanotrack_backbone_path = os.path.join(pkg_share_path, 'models', 'nanotrack_backbone_fp16.engine')
+    default_nanotrack_head_path = os.path.join(pkg_share_path, 'models', 'nanotrack_head_fp16.engine')
 
     # --- 声明启动参数 ---
     declare_trt_engine_path_arg = DeclareLaunchArgument(
@@ -46,7 +46,7 @@ def generate_launch_description():
     
     declare_yolo_conf_threshold_arg = DeclareLaunchArgument(
         'yolo_conf_threshold',
-        default_value='0.3',
+        default_value='0.2',
         description='Confidence threshold for YOLO detection.'
     )
     
@@ -93,7 +93,7 @@ def generate_launch_description():
             'pytracking_name': LaunchConfiguration('pytracking_name'),
             'pytracking_param': LaunchConfiguration('pytracking_param'),
             'yolo_nms_threshold': 0.4,
-            'yolo_interval': 3,
+            'yolo_interval': 2,
             'iou_reset_threshold': 0.3,
             'iou_calibrate_threshold': 0.6,
             'lost_max_count': 30,
