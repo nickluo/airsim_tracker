@@ -14,7 +14,7 @@ interceptor_name = "Copter"
 vehicle_name = "TargetDrone"
 
 movement_test = True  # 是否进行运动测试
-movement_radius = 20.0  # 圆周半径（米）
+movement_radius = 30.0  # 圆周半径（米）
 movement_speed = 5.0  # 目标无人机的移动速度（米/秒）
 
 print(f"控制无人机: {vehicle_name}")
@@ -51,7 +51,7 @@ print(f"当前高度: {z}")
 # 移动到当前位置上方5米处并悬停
 # moveToPositionAsync(x, y, z, velocity)
 # z轴在NED坐标系中是向下的，所以要飞得更高，需要使用一个更小的负值。
-hover_alt = z - 40
+hover_alt = z - 70
 print(f"准备移动到高度 {hover_alt} 并悬停...")
 client.moveToPositionAsync(state.kinematics_estimated.position.x_val, 
                            state.kinematics_estimated.position.y_val, 
@@ -70,6 +70,7 @@ print(f"Relative position of {vehicle_name} with respect to {interceptor_name}: 
 
 # 开始圆周运动
 if movement_test:
+    input('按Enter键开始圆周运动...')
     print(f"开始以{movement_speed}m/s速度做圆周运动, 按Enter键结束...")
 else:
     print("按Enter键结束...")
@@ -102,9 +103,12 @@ angle = 0
 while not stop_flag[0]:
     if (movement_test):
         # 计算速度分量
-        vx = -velocity * np.sin(angle)
-        vy = velocity * np.cos(angle)
-        vz = 0
+        vx = velocity * np.sin(angle)
+        vy = -velocity * np.cos(angle)
+        # vz = 0
+
+        state = client.getMultirotorState(vehicle_name=vehicle_name)
+        vz = (state.kinematics_estimated.position.z_val + 70) / dt  # 保持高度不变
         
         # 设置速度
         client.moveByVelocityAsync(vx, vy, vz, duration=dt, vehicle_name=vehicle_name).join()
