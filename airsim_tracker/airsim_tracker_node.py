@@ -2,6 +2,7 @@
 import cv2
 import threading
 import time
+import math
 import tensorrt as trt
 import pycuda.driver as cuda
 import numpy as np
@@ -27,7 +28,7 @@ from rclpy.node import Node
 from std_msgs.msg import Int8
 from std_msgs.msg import Header
 from mavros_msgs.msg import StatusText
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, Imu
 from vision_msgs.msg import Detection2D, Detection2DArray, BoundingBox2D, ObjectHypothesisWithPose
 from cv_bridge import CvBridge
 
@@ -565,6 +566,7 @@ class AirSimTrackerNode(Node):
         self.detection_publisher = self.create_publisher(Detection2D, '/fpv/target_bbox', 10)
         self.status_text_publisher = self.create_publisher(StatusText, '/mavros/statustext/send', 10)
         self.tracker_state_publisher = self.create_publisher(Int8, '/fpv/tracker_state', 10)
+        self.gimbal_publisher = self.create_publisher(Imu, '/fpv/gimbal', 10)
         self.bridge = CvBridge()
 
         self.input_shape = (1, 3, 640, 640)  # 默认YOLO输入尺寸，需根据实际模型调整
@@ -573,6 +575,12 @@ class AirSimTrackerNode(Node):
         self.client = None
         self.image_request = None
         
+        self.gimbal_thread = None
+        
+        # --- 云台历史姿态用于计算角速度 ---
+        self.gimbal_prev_orientation = None  # (roll, pitch, yaw)
+        self.gimbal_prev_time = None
+
         # --- 日志追踪器信息 ---
         self.get_logger().info(f"Using tracker type: {self.TRACKER_TYPE}")
         if self.TRACKER_TYPE == 'pytracking':
@@ -584,6 +592,10 @@ class AirSimTrackerNode(Node):
             shared_data["exit_event"].set()
             self.work_thread.join()        
             self.trt_thread.join()
+            if self.gimbal_thread:
+                self.gimbal_thread.join()
+                self.gimbal_thread = None
+            
             shared_data["exit_event"].clear()
             self.running = False
             self.status_text_publisher.publish(StatusText(
@@ -621,6 +633,10 @@ class AirSimTrackerNode(Node):
                 daemon=True
             )
             self.trt_thread.start()
+
+            # --- 启动云台控制线程 ---
+            self.gimbal_thread = threading.Thread(target=self.gimbal_control_loop, daemon=True)
+            self.gimbal_thread.start()
 
             # --- 主处理循环的计时器 ---
             self.work_thread = threading.Thread(target=self.process, daemon=True)
@@ -729,7 +745,7 @@ class AirSimTrackerNode(Node):
                 self.image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
             while not shared_data["exit_event"].is_set():
                 self.process_frame_callback()
-                time.sleep(0.001)
+                time.sleep(0.001) # Removed sleep to maximize frame rate, simGetImages is blocking anyway
         finally:
             del self.client
             self.client = None
@@ -740,22 +756,100 @@ class AirSimTrackerNode(Node):
                 self.cuda_ctx.pop()
                 print("CUDA context cleaned up for process thread")
 
+    def gimbal_control_loop(self):
+        """Gimbal control thread to decouple camera pose updates from image processing"""
+        gimbal_client = airsim.MultirotorClient()
+        try:
+            gimbal_client.confirmConnection()
+            interceptor_name = "Copter"
+            
+            while not shared_data["exit_event"].is_set():
+                # Gimbal control to keep AirSim camera pointing forward
+                try:
+                    current_time = time.perf_counter()
+                    # Calculate camera orientation to keep horizon level
+                    # Camera pose is RELATIVE to the vehicle body
+                    # To keep camera level, compensate for vehicle roll and pitch
+                    vehicle_pose = gimbal_client.simGetVehiclePose(interceptor_name)
+                    vehicle_roll, vehicle_pitch, vehicle_yaw = airsim.quaternion_to_euler_angles(vehicle_pose.orientation)
+                    # Stabilization = 0
+                    # camera_orientation = airsim.euler_to_quaternion(-vehicle_roll, -vehicle_pitch, 0)
+                    # Stabilization > 0 
+                    camera_orientation = airsim.euler_to_quaternion(0, 0, vehicle_yaw)
+                    # delta is relative offset in vehicle body frame (NED: X=forward, Y=right, Z=down)
+                    delta = airsim.Vector3r(0.3, 0.0, -0.45)  # forward 0.3m, up 0.45m
+                    gimbal_client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
+                    
+                    info = gimbal_client.simGetCameraInfo("0", interceptor_name)  # Ensure camera exists
+                    # Get camera orientation in euler angles (FLU frame)
+                    cam_roll, cam_pitch, cam_yaw = airsim.quaternion_to_euler_angles(info.pose.orientation)
+                    
+                    gimbal_imu = Imu()
+                    gimbal_imu.header.stamp = self.get_clock().now().to_msg()
+                    gimbal_imu.header.frame_id = "gimbal"
+                    gimbal_imu.orientation.w = info.pose.orientation.w_val
+                    gimbal_imu.orientation.x = info.pose.orientation.x_val
+                    gimbal_imu.orientation.y = info.pose.orientation.y_val
+                    gimbal_imu.orientation.z = info.pose.orientation.z_val
+
+                    relative_quaternion = vehicle_pose.orientation.inverse().rotate(info.pose.orientation)
+                    rel_roll, rel_pitch, rel_yaw = airsim.quaternion_to_euler_angles(relative_quaternion)
+                    # Store relative orientation in covariance fields
+                    gimbal_imu.orientation_covariance[0] = rel_roll
+                    gimbal_imu.orientation_covariance[1] = rel_pitch
+                    gimbal_imu.orientation_covariance[2] = rel_yaw
+
+                    # Calculate rates of roll, pitch, yaw (FLU frame) from history camera orientations
+                    if self.gimbal_prev_orientation is not None and self.gimbal_prev_time is not None:
+                        dt = current_time - self.gimbal_prev_time
+                        if dt > 0.001:  # Avoid division by very small dt
+                            prev_roll, prev_pitch, prev_yaw = self.gimbal_prev_orientation
+                            
+                            # Calculate angular velocity (rad/s)
+                            roll_rate = (cam_roll - prev_roll) / dt
+                            pitch_rate = (cam_pitch - prev_pitch) / dt
+                            
+                            # Handle yaw wrap-around (-pi to pi)
+                            yaw_diff = cam_yaw - prev_yaw
+                            if yaw_diff > math.pi:
+                                yaw_diff -= 2 * math.pi
+                            elif yaw_diff < -math.pi:
+                                yaw_diff += 2 * math.pi
+                            yaw_rate = yaw_diff / dt
+                            
+                            # FLU frame: x=forward, y=left, z=up
+                            # Angular velocity: x=roll rate, y=pitch rate, z=yaw rate
+                            gimbal_imu.angular_velocity.x = roll_rate
+                            gimbal_imu.angular_velocity.y = pitch_rate
+                            gimbal_imu.angular_velocity.z = yaw_rate
+                    
+                    # Update history
+                    self.gimbal_prev_orientation = (cam_roll, cam_pitch, cam_yaw)
+                    self.gimbal_prev_time = current_time
+                    self.gimbal_publisher.publish(gimbal_imu)
+                    
+                    
+                except Exception as e:
+                    pass # Ignore transient errors
+                
+                time.sleep(0.0025) # 400Hz update rate
+        except Exception as e:
+            self.get_logger().error(f"Gimbal thread crashed: {e}")
+        finally:
+            # Reset history on exit
+            self.gimbal_prev_orientation = None
+            self.gimbal_prev_time = None
+            # Explicitly cleanup client
+            gimbal_client = None
+
     def process_frame_callback(self):
         """主回调函数，处理每一帧"""
         frame = self.read_image_from_airsim()
         if frame is None:
             return
         
-        # Gimbal control to keep AirSim camera pointing forward
-        interceptor_name = "Copter"
-        # self.client.enableApiControl(True, interceptor_name)
-        # pose = self.client.simGetObjectPose(interceptor_name)
-        pose = self.client.simGetVehiclePose(interceptor_name)
-        _, _, yaw_rad = airsim.quaternion_to_euler_angles(pose.orientation)
-        camera_orientation = airsim.euler_to_quaternion(0, 0, yaw_rad)  # 保持水平，只使用偏航角
-        # camera_orientation = airsim.euler_to_quaternion(-roll_rad, -pitch_rad, 0)  # 保持水平，只使用偏航角
-        delta = airsim.Vector3r(0.3, 0.0, -0.45)  # 相对于无人机位置的偏移
-        self.client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
+        # Gimbal control moved to separate thread (gimbal_control_loop)
+        
         t0 = time.perf_counter()
         status_text_index = -1 # Unknown
         self.frame_count += 1
@@ -772,31 +866,37 @@ class AirSimTrackerNode(Node):
                     shared_data["process_new_frame"] = True
 
             with shared_data["lock"]:
-                if shared_data["detection_ready"] and shared_data["new_detections"]:
-                    yolo_box = shared_data["new_detections"][0]
-                    shared_data["detection_ready"] = False
+                if shared_data["detection_ready"]:
+                    detections = shared_data["new_detections"]
+                    shared_data["detection_ready"] = False  # 总是重置标志，即使没有检测结果
                     
-                    # 创建新的追踪器包装器
-                    self.tracker = TrackerWrapper(
-                        tracker_type=self.TRACKER_TYPE,
-                        tracker_name=self.PYTRACKING_NAME,
-                        tracker_param=self.PYTRACKING_PARAM,
-                        nanotrack_backbone=self.NANOTRACK_BACKBONE,
-                        nanotrack_head=self.NANOTRACK_HEAD
-                    )
-                    
-                    # 初始化追踪器
-                    if self.tracker.initialize(processed_frame, yolo_box):
-                        self.kf.initialize(yolo_box)
-                        self.display_box = tuple(yolo_box)
-                        self.previous_box = self.display_box
-                        self.tracker_initialized = True
-                        self.yolo_lost = 0
-                        self.get_logger().info(f"Tracker initialized with {self.tracker.tracker_type} at: {yolo_box}")
-                        status_text_index = 1 # Target found
+                    if detections and len(detections) > 0:
+                        yolo_box = detections[0]
                     else:
-                        self.get_logger().error(f"Failed to initialize {self.tracker.tracker_type} tracker")
-                        self.tracker = None
+                        yolo_box = None
+                        
+                    if yolo_box is not None:
+                        # 创建新的追踪器包装器
+                        self.tracker = TrackerWrapper(
+                            tracker_type=self.TRACKER_TYPE,
+                            tracker_name=self.PYTRACKING_NAME,
+                            tracker_param=self.PYTRACKING_PARAM,
+                            nanotrack_backbone=self.NANOTRACK_BACKBONE,
+                            nanotrack_head=self.NANOTRACK_HEAD
+                        )
+                    
+                        # 初始化追踪器
+                        if self.tracker.initialize(processed_frame, yolo_box):
+                            self.kf.initialize(yolo_box)
+                            self.display_box = tuple(yolo_box)
+                            self.previous_box = self.display_box
+                            self.tracker_initialized = True
+                            self.yolo_lost = 0
+                            self.get_logger().info(f"Tracker initialized with {self.tracker.tracker_type} at: {yolo_box}")
+                            status_text_index = 1 # Target found
+                        else:
+                            self.get_logger().error(f"Failed to initialize {self.tracker.tracker_type} tracker")
+                            self.tracker = None
         # 2. 如果追踪器已初始化，则进行追踪（ROI优先）
         else:
             self.display_box = self.kf.predict()
@@ -808,15 +908,27 @@ class AirSimTrackerNode(Node):
                     tracker_box_tuple = tuple(map(int, tracker_box))
                     if self.is_box_jump(self.previous_box, tracker_box_tuple, 
                                        self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO):
-                        self.get_logger().warn("Box jump detected! Re-initializing...")
-                        self.tracker_initialized = False
-                        self.display_box = None
-                        self.previous_box = None
-                        return
-                    
-                    self.kf.correct(tracker_box_tuple)
-                    self.previous_box = tracker_box_tuple
-                    display_info, color = f"Tracking ({self.tracker.tracker_type})", (0, 255, 0)
+                        self.get_logger().warn(f"Box jump detected! prev={self.previous_box}, curr={tracker_box_tuple}")
+                        self.jump_counter = getattr(self, 'jump_counter', 0) + 1
+                        
+                        # 连续3次跳变才重置，否则使用卡尔曼滤波器预测
+                        if self.jump_counter >= 3:
+                            self.get_logger().warn("Persistent jump, re-initializing tracker...")
+                            self.tracker_initialized = False
+                            self.display_box = None
+                            self.previous_box = None
+                            self.jump_counter = 0
+                            return
+                        else:
+                            # 使用卡尔曼滤波器预测代替跳变的检测结果
+                            self.get_logger().info(f"Using KF prediction instead of jumped bbox (counter={self.jump_counter})")
+                            display_info, color = "KF Predict (Jump)", (0, 165, 255)
+                            # 不更新previous_box，保持上一次的
+                    else:
+                        self.jump_counter = 0  # 重置跳变计数
+                        self.kf.correct(tracker_box_tuple)
+                        self.previous_box = tracker_box_tuple
+                        display_info, color = f"Tracking ({self.tracker.tracker_type})", (0, 255, 0)
                 else:
                     display_info, color = "Predicting", (0, 165, 255)
                 status_text_index = 2 # Tracking
@@ -838,20 +950,31 @@ class AirSimTrackerNode(Node):
             
             # 检查YOLO检测结果
             yolo_detections = None
+            detection_was_ready = False
             with shared_data["lock"]:
                 if shared_data["detection_ready"]:
+                    detection_was_ready = True
                     yolo_detections = shared_data["new_detections"]
-                    shared_data["detection_ready"] = False
+                    shared_data["detection_ready"] = False  # 总是重置标志
 
-            if yolo_detections:
-                self.yolo_lost = 0
-                best_match_box = yolo_detections[0]  # 已经是最高置信度的结果
+            if detection_was_ready:  # 只有在有新的检测结果时才处理
+                if yolo_detections and len(yolo_detections) > 0:
+                    self.yolo_lost = 0
+                    best_match_box = yolo_detections[0]  # 已经是最高置信度的结果
+                else:
+                    best_match_box = None
                 
                 if best_match_box:
                     current_iou = iou(self.display_box, best_match_box)
                     
-                    # 如果追踪器丢失或IOU太低，用YOLO结果重置追踪器
-                    if not ok or current_iou < self.IOU_RESET_THRESHOLD:
+                    # 检查YOLO检测结果是否有严重跳变（可能检测到了其他物体）
+                    yolo_jump = self.is_box_jump(self.previous_box, tuple(best_match_box),
+                                                  self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                    
+                    if yolo_jump and current_iou < self.IOU_CALIBRATE_THRESHOLD:
+                        # YOLO检测到完全不同的物体，忽略此检测
+                        self.get_logger().warn(f"YOLO detection jump ignored! IOU={current_iou:.2f}, prev={self.previous_box}, yolo={best_match_box}")
+                    elif not ok or current_iou < self.IOU_RESET_THRESHOLD:
                         # 重新创建追踪器
                         self.tracker = TrackerWrapper(
                             tracker_type=self.TRACKER_TYPE,
@@ -872,13 +995,15 @@ class AirSimTrackerNode(Node):
                         self.kf.correct(best_match_box)
                         self.previous_box = tuple(best_match_box)
                         display_info, color = "Calibrated", (255, 0, 255)
-            else: # 如果YOLO没有检测到目标
-                self.yolo_lost += 1
-                if self.yolo_lost >= self.LOST_MAX_COUNT:
-                    self.tracker_initialized = False
-                    self.display_box = None
-                    self.get_logger().warn("Target lost. Re-initializing detection.")
-                    status_text_index = 3 # Target lost
+                else:  # 如果YOLO没有检测到目标 (best_match_box is None)
+                    self.yolo_lost += 1
+                    self.get_logger().info(f"YOLO detection failed, lost count: {self.yolo_lost}/{self.LOST_MAX_COUNT}")
+                    if self.yolo_lost >= self.LOST_MAX_COUNT:
+                        self.tracker_initialized = False
+                        self.display_box = None
+                        self.previous_box = None
+                        self.get_logger().warn("Target lost. Re-initializing detection.")
+                        status_text_index = 3 # Target lost
         t1 = time.perf_counter()
         print(f"Frame processed in {(t1 - t0)*1000:.2f} ms")
         # 3. 绘制信息并发布
@@ -938,8 +1063,12 @@ class AirSimTrackerNode(Node):
         print("Shutting down...")
         # self.timer.cancel()
         shared_data["exit_event"].set()
-        self.work_thread.join()        
-        self.trt_thread.join()
+        if hasattr(self, 'work_thread') and self.work_thread.is_alive():
+            self.work_thread.join()
+        if hasattr(self, 'trt_thread') and self.trt_thread.is_alive():
+            self.trt_thread.join()
+        if self.gimbal_thread and self.gimbal_thread.is_alive():
+             self.gimbal_thread.join()
         super().destroy_node()
 
 
