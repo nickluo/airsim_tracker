@@ -453,7 +453,7 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                                 all_target_boxes.append(box)
                                 all_target_scores.append(score)
                         
-                        print(f"Full-frame Detections: {len(all_target_boxes)} targets found")
+                        # print(f"Full-frame Detections: {len(all_target_boxes)} targets found")
                         
                         # 如果全图检测失败，切分图像检测
                         if len(all_target_boxes) == 0:
@@ -469,7 +469,7 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                                 if len(all_target_boxes) > 0:
                                     break  # 一旦找到目标就停止切分检测
                             
-                            print(f"Tiled Detections: {len(all_target_boxes)} targets found")
+                            # print(f"Tiled Detections: {len(all_target_boxes)} targets found")
                 
                 # 选择置信度最高的检测结果
                 best_box = None
@@ -480,8 +480,8 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                     best_score = all_target_scores[best_idx]
                     print(f"Best detection: {best_box} with score {best_score:.3f}")
                 
-                t1 = time.perf_counter()
-                print(f"YOLO processed in {(t1 - t0)*1000:.2f} ms")
+                # t1 = time.perf_counter()
+                # print(f"YOLO processed in {(t1 - t0)*1000:.2f} ms")
                 
                 with shared_data["lock"]:
                     shared_data["new_detections"] = [best_box] if best_box else None
@@ -772,7 +772,9 @@ class AirSimTrackerNode(Node):
             while not shared_data["exit_event"].is_set():
                 # Gimbal control to keep AirSim camera pointing forward
                 try:
-                    current_time = time.perf_counter()
+                    # Use ROS time (which maps to sim time if use_sim_time=true) for calculating physics derivatives!
+                    # Do NOT use time.perf_counter() because wall clock time has no relation to AirSim frames.
+                    current_time = self.get_clock().now().nanoseconds / 1e9
                     # Calculate camera orientation to keep horizon level
                     # Camera pose is RELATIVE to the vehicle body
                     # To keep camera level, compensate for vehicle roll and pitch
@@ -809,7 +811,18 @@ class AirSimTrackerNode(Node):
                     gimbal_imu.orientation.z = s * (qw - qz)
 
                     # Relative orientation (camera w.r.t. vehicle) in NED/FRD
-                    relative_quaternion = vehicle_pose.orientation.inverse().rotate(info.pose.orientation)
+                    # Compute q_rel = q_vehicle_conjugate * q_camera directly
+                    # (avoids Quaternionr.rotate() which has a buggy strict float == 1 length check)
+                    vq = vehicle_pose.orientation
+                    cq = info.pose.orientation
+                    # For unit quaternion, inverse ≈ conjugate: q* = (-x, -y, -z, w)
+                    vq_conj = airsim.Quaternionr(x_val=-vq.x_val, y_val=-vq.y_val, z_val=-vq.z_val, w_val=vq.w_val)
+                    relative_quaternion = vq_conj * cq
+                    # Debug: log quaternion lengths if they deviate from 1.0
+                    vq_len = math.sqrt(vq.w_val**2 + vq.x_val**2 + vq.y_val**2 + vq.z_val**2)
+                    cq_len = math.sqrt(cq.w_val**2 + cq.x_val**2 + cq.y_val**2 + cq.z_val**2)
+                    if abs(vq_len - 1.0) > 0.01 or abs(cq_len - 1.0) > 0.01:
+                        print(f"[gimbal] WARNING quaternion not unit: vehicle_len={vq_len:.6f}, camera_len={cq_len:.6f}")
                     rel_roll_ned, rel_pitch_ned, rel_yaw_ned = airsim.quaternion_to_euler_angles(relative_quaternion)
                     # Convert relative orientation from FRD to FLU convention
                     # FRD→FLU: roll stays, pitch negates, yaw negates
@@ -817,38 +830,57 @@ class AirSimTrackerNode(Node):
                     gimbal_imu.orientation_covariance[1] = -rel_pitch_ned     # pitch: negated
                     gimbal_imu.orientation_covariance[2] = -rel_yaw_ned       # yaw: negated
 
-                    # Calculate angular velocity in FLU body frame from NED euler angle history
+                    # Calculate angular velocity in FLU body frame from quaternion history
                     if self.gimbal_prev_orientation is not None and self.gimbal_prev_time is not None:
                         dt = current_time - self.gimbal_prev_time
                         if dt > 0.001:  # Avoid division by very small dt
-                            prev_roll_ned, prev_pitch_ned, prev_yaw_ned = self.gimbal_prev_orientation
+                            pw, px, py, pz = self.gimbal_prev_orientation
                             
-                            # Calculate NED euler angle rates (rad/s)
-                            roll_rate_ned = (cam_roll_ned - prev_roll_ned) / dt
-                            pitch_rate_ned = (cam_pitch_ned - prev_pitch_ned) / dt
+                            # q_delta = q_prev_inv * q_curr
+                            # Calculates rotation in the FRD body frame
+                            dw = pw*qw + px*qx + py*qy + pz*qz
+                            dx = pw*qx - px*qw - py*qz + pz*qy
+                            dy = pw*qy + px*qz - py*qw - pz*qx
+                            dz = pw*qz - px*qy + py*qx - pz*qw
                             
-                            # Handle yaw wrap-around (-pi to pi)
-                            yaw_diff = cam_yaw_ned - prev_yaw_ned
-                            if yaw_diff > math.pi:
-                                yaw_diff -= 2 * math.pi
-                            elif yaw_diff < -math.pi:
-                                yaw_diff += 2 * math.pi
-                            yaw_rate_ned = yaw_diff / dt
+                            # Shortest path
+                            if dw < 0:
+                                dw, dx, dy, dz = -dw, -dx, -dy, -dz
+                                
+                            dw = max(-1.0, min(1.0, dw))
+                            angle = 2.0 * math.acos(dw)
+                            norm = math.sqrt(dx*dx + dy*dy + dz*dz)
                             
-                            # Convert angular velocity from FRD to FLU body frame
-                            # FRD→FLU: x(Forward) same, y(Right→Left) negate, z(Down→Up) negate
-                            gimbal_imu.angular_velocity.x = roll_rate_ned
-                            gimbal_imu.angular_velocity.y = -pitch_rate_ned
-                            gimbal_imu.angular_velocity.z = -yaw_rate_ned
-                    
-                    # Update history (store NED euler angles for rate computation)
-                    self.gimbal_prev_orientation = (cam_roll_ned, cam_pitch_ned, cam_yaw_ned)
-                    self.gimbal_prev_time = current_time
-                    self.gimbal_publisher.publish(gimbal_imu)
+                            if norm > 1e-6:
+                                wx = (dx / norm) * angle / dt
+                                wy = (dy / norm) * angle / dt
+                                wz = (dz / norm) * angle / dt
+                                
+                                # Convert angular velocity from FRD to FLU body frame
+                                # FRD→FLU: x(Forward) same, y(Right→Left) negate, z(Down→Up) negate
+                                gimbal_imu.angular_velocity.x = wx
+                                gimbal_imu.angular_velocity.y = -wy
+                                gimbal_imu.angular_velocity.z = -wz
+                                
+                                # CRITICAL: Only update prev when pose actually changed!
+                                # This prevents 400Hz/100Hz aliasing: when AirSim hasn't ticked,
+                                # the quaternion is identical, so we keep the OLD prev_time.
+                                # When the pose finally changes, dt correctly spans the full
+                                # physics interval, giving accurate angular velocity.
+                                self.gimbal_prev_orientation = (qw, qx, qy, qz)
+                                self.gimbal_prev_time = current_time
+                                self.gimbal_publisher.publish(gimbal_imu)
+                            # else: pose unchanged, skip this frame entirely
+                    else:
+                        # First frame: initialize history, publish with zero angular velocity
+                        self.gimbal_prev_orientation = (qw, qx, qy, qz)
+                        self.gimbal_prev_time = current_time
+                        self.gimbal_publisher.publish(gimbal_imu)
                     
                     
                 except Exception as e:
-                    pass # Ignore transient errors
+                    print(f"Exception in gimbal control loop: {e}")
+                    # pass # Ignore transient errors
                 
                 time.sleep(0.0025) # 400Hz update rate
         except Exception as e:
@@ -872,7 +904,7 @@ class AirSimTrackerNode(Node):
         status_text_index = -1 # Unknown
         self.frame_count += 1
         processed_frame = frame.copy()
-        print(f'self.tracker_initialized {self.tracker_initialized}')
+        # print(f'self.tracker_initialized {self.tracker_initialized}')
 
         # 0. 检查TRT线程健康状态
         trt_dead = False
@@ -1082,8 +1114,8 @@ class AirSimTrackerNode(Node):
                     self.display_box = None
                     self.previous_box = None
                     self.no_detection_frames = 0
-        t1 = time.perf_counter()
-        print(f"Frame processed in {(t1 - t0)*1000:.2f} ms")
+        # t1 = time.perf_counter()
+        # print(f"Frame processed in {(t1 - t0)*1000:.2f} ms")
         # 3. 绘制信息并发布
         if self.display_box:
             cv2.rectangle(processed_frame, self.display_box, color, 2, 1)
@@ -1101,7 +1133,7 @@ class AirSimTrackerNode(Node):
         cv2.putText(processed_frame, display_info, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
         
         # 发布图像消息
-        print('Publishing image frame...')
+        # print('Publishing image frame...')
         self.image_publisher.publish(self.bridge.cv2_to_imgmsg(processed_frame, "bgr8"))   
 
     def publish_detections(self, box):
