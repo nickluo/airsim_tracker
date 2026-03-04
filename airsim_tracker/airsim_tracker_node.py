@@ -787,50 +787,62 @@ class AirSimTrackerNode(Node):
                     gimbal_client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
                     
                     info = gimbal_client.simGetCameraInfo("0", interceptor_name)  # Ensure camera exists
-                    # Get camera orientation in euler angles (FLU frame)
-                    cam_roll, cam_pitch, cam_yaw = airsim.quaternion_to_euler_angles(info.pose.orientation)
+                    # Get camera orientation euler angles in NED convention from AirSim
+                    cam_roll_ned, cam_pitch_ned, cam_yaw_ned = airsim.quaternion_to_euler_angles(info.pose.orientation)
                     
                     gimbal_imu = Imu()
                     gimbal_imu.header.stamp = self.get_clock().now().to_msg()
                     gimbal_imu.header.frame_id = "gimbal"
-                    gimbal_imu.orientation.w = info.pose.orientation.w_val
-                    gimbal_imu.orientation.x = info.pose.orientation.x_val
-                    gimbal_imu.orientation.y = info.pose.orientation.y_val
-                    gimbal_imu.orientation.z = info.pose.orientation.z_val
+                    
+                    # Convert orientation quaternion from NED to ENU (ROS2 REP-103)
+                    # q_enu = q_ned2enu * q_ned * q_frd2flu^(-1)
+                    # where q_ned2enu = (0, 1/√2, 1/√2, 0), q_frd2flu^(-1) = (0, -1, 0, 0)
+                    # Result: q_enu = ((w+z)/√2, (x+y)/√2, (x-y)/√2, (w-z)/√2)
+                    qw = info.pose.orientation.w_val
+                    qx = info.pose.orientation.x_val
+                    qy = info.pose.orientation.y_val
+                    qz = info.pose.orientation.z_val
+                    s = 1.0 / math.sqrt(2.0)
+                    gimbal_imu.orientation.w = s * (qw + qz)
+                    gimbal_imu.orientation.x = s * (qx + qy)
+                    gimbal_imu.orientation.y = s * (qx - qy)
+                    gimbal_imu.orientation.z = s * (qw - qz)
 
+                    # Relative orientation (camera w.r.t. vehicle) in NED/FRD
                     relative_quaternion = vehicle_pose.orientation.inverse().rotate(info.pose.orientation)
-                    rel_roll, rel_pitch, rel_yaw = airsim.quaternion_to_euler_angles(relative_quaternion)
-                    # Store relative orientation in covariance fields
-                    gimbal_imu.orientation_covariance[0] = rel_roll
-                    gimbal_imu.orientation_covariance[1] = rel_pitch
-                    gimbal_imu.orientation_covariance[2] = rel_yaw
+                    rel_roll_ned, rel_pitch_ned, rel_yaw_ned = airsim.quaternion_to_euler_angles(relative_quaternion)
+                    # Convert relative orientation from FRD to FLU convention
+                    # FRD→FLU: roll stays, pitch negates, yaw negates
+                    gimbal_imu.orientation_covariance[0] = rel_roll_ned       # roll: same sign
+                    gimbal_imu.orientation_covariance[1] = -rel_pitch_ned     # pitch: negated
+                    gimbal_imu.orientation_covariance[2] = -rel_yaw_ned       # yaw: negated
 
-                    # Calculate rates of roll, pitch, yaw (FLU frame) from history camera orientations
+                    # Calculate angular velocity in FLU body frame from NED euler angle history
                     if self.gimbal_prev_orientation is not None and self.gimbal_prev_time is not None:
                         dt = current_time - self.gimbal_prev_time
                         if dt > 0.001:  # Avoid division by very small dt
-                            prev_roll, prev_pitch, prev_yaw = self.gimbal_prev_orientation
+                            prev_roll_ned, prev_pitch_ned, prev_yaw_ned = self.gimbal_prev_orientation
                             
-                            # Calculate angular velocity (rad/s)
-                            roll_rate = (cam_roll - prev_roll) / dt
-                            pitch_rate = (cam_pitch - prev_pitch) / dt
+                            # Calculate NED euler angle rates (rad/s)
+                            roll_rate_ned = (cam_roll_ned - prev_roll_ned) / dt
+                            pitch_rate_ned = (cam_pitch_ned - prev_pitch_ned) / dt
                             
                             # Handle yaw wrap-around (-pi to pi)
-                            yaw_diff = cam_yaw - prev_yaw
+                            yaw_diff = cam_yaw_ned - prev_yaw_ned
                             if yaw_diff > math.pi:
                                 yaw_diff -= 2 * math.pi
                             elif yaw_diff < -math.pi:
                                 yaw_diff += 2 * math.pi
-                            yaw_rate = yaw_diff / dt
+                            yaw_rate_ned = yaw_diff / dt
                             
-                            # FLU frame: x=forward, y=left, z=up
-                            # Angular velocity: x=roll rate, y=pitch rate, z=yaw rate
-                            gimbal_imu.angular_velocity.x = roll_rate
-                            gimbal_imu.angular_velocity.y = pitch_rate
-                            gimbal_imu.angular_velocity.z = yaw_rate
+                            # Convert angular velocity from FRD to FLU body frame
+                            # FRD→FLU: x(Forward) same, y(Right→Left) negate, z(Down→Up) negate
+                            gimbal_imu.angular_velocity.x = roll_rate_ned
+                            gimbal_imu.angular_velocity.y = -pitch_rate_ned
+                            gimbal_imu.angular_velocity.z = -yaw_rate_ned
                     
-                    # Update history
-                    self.gimbal_prev_orientation = (cam_roll, cam_pitch, cam_yaw)
+                    # Update history (store NED euler angles for rate computation)
+                    self.gimbal_prev_orientation = (cam_roll_ned, cam_pitch_ned, cam_yaw_ned)
                     self.gimbal_prev_time = current_time
                     self.gimbal_publisher.publish(gimbal_imu)
                     
