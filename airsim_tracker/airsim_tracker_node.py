@@ -501,11 +501,14 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
             shared_data["detection_ready"] = True  # 标记完成以避免主线程无限等待
             shared_data["new_detections"] = None
             shared_data["roi_info"] = None  # 清除ROI信息
+            shared_data["trt_thread_dead"] = True  # 标记TRT线程已死亡
     finally:
         try:
             ctx.pop()
         except Exception as ctx_err:
             print(f"Error popping CUDA context: {ctx_err}")
+        with shared_data["lock"]:
+            shared_data["trt_thread_dead"] = True
         print("TensorRT worker thread finished.")
 
 class AirSimTrackerNode(Node):
@@ -615,6 +618,7 @@ class AirSimTrackerNode(Node):
                 shared_data["process_new_frame"] = False
                 shared_data["detection_ready"] = False
                 shared_data["idle"] = True
+                shared_data["trt_thread_dead"] = False
             # --- 初始化追踪器和状态变量 ---
             self.last_status_text_index = -1
             self.tracker = None
@@ -624,6 +628,8 @@ class AirSimTrackerNode(Node):
             self.previous_box = None  # 用于跳变检测
             self.frame_count = 0
             self.yolo_lost = 0
+            self.no_detection_frames = 0  # 无检测信号帧计数
+            self.yolo_jump_count = 0  # YOLO跳变连续计数
 
             # --- 启动 TensorRT 工作线程 ---
             self.trt_thread = threading.Thread(
@@ -777,7 +783,7 @@ class AirSimTrackerNode(Node):
                     # Stabilization > 0 
                     camera_orientation = airsim.euler_to_quaternion(0, 0, vehicle_yaw)
                     # delta is relative offset in vehicle body frame (NED: X=forward, Y=right, Z=down)
-                    delta = airsim.Vector3r(0.3, 0.0, -0.45)  # forward 0.3m, up 0.45m
+                    delta = airsim.Vector3r(0.3, 0.0, -0.2)  # forward 0.3m, up 0.2m
                     gimbal_client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
                     
                     info = gimbal_client.simGetCameraInfo("0", interceptor_name)  # Ensure camera exists
@@ -855,6 +861,28 @@ class AirSimTrackerNode(Node):
         self.frame_count += 1
         processed_frame = frame.copy()
         print(f'self.tracker_initialized {self.tracker_initialized}')
+
+        # 0. 检查TRT线程健康状态
+        trt_dead = False
+        with shared_data["lock"]:
+            trt_dead = shared_data.get("trt_thread_dead", False)
+        
+        if trt_dead or (hasattr(self, 'trt_thread') and not self.trt_thread.is_alive()):
+            self.get_logger().error("TRT worker thread died! Restarting...")
+            with shared_data["lock"]:
+                shared_data["trt_thread_dead"] = False
+                shared_data["idle"] = True
+                shared_data["process_new_frame"] = False
+                shared_data["detection_ready"] = False
+            self.trt_thread = threading.Thread(
+                target=trt_worker,
+                args=(self.TRT_ENGINE_PATH, self.YOLO_CONF_THRESHOLD, self.YOLO_NMS_THRESHOLD,
+                    self.TARGET_CLASS_ID, self.MAX_BOX_AREA_RATIO),
+                daemon=True
+            )
+            self.trt_thread.start()
+            self.get_logger().info("TRT worker thread restarted.")
+
         # 1. 如果追踪器未初始化，则进行目标检测（全图->切分）
         if not self.tracker_initialized:
             display_info, color = "Detecting...", (255, 255, 0)
@@ -899,6 +927,7 @@ class AirSimTrackerNode(Node):
                             self.tracker = None
         # 2. 如果追踪器已初始化，则进行追踪（ROI优先）
         else:
+            ok = False  # 初始化ok变量，防止后续引用未定义
             self.display_box = self.kf.predict()
             if self.tracker is not None:
                 ok, tracker_box = self.tracker.update(processed_frame)
@@ -957,7 +986,8 @@ class AirSimTrackerNode(Node):
                     yolo_detections = shared_data["new_detections"]
                     shared_data["detection_ready"] = False  # 总是重置标志
 
-            if detection_was_ready:  # 只有在有新的检测结果时才处理
+            if detection_was_ready:
+                self.no_detection_frames = 0  # 收到检测信号，重置无信号计数
                 if yolo_detections and len(yolo_detections) > 0:
                     self.yolo_lost = 0
                     best_match_box = yolo_detections[0]  # 已经是最高置信度的结果
@@ -972,9 +1002,28 @@ class AirSimTrackerNode(Node):
                                                   self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
                     
                     if yolo_jump and current_iou < self.IOU_CALIBRATE_THRESHOLD:
-                        # YOLO检测到完全不同的物体，忽略此检测
-                        self.get_logger().warn(f"YOLO detection jump ignored! IOU={current_iou:.2f}, prev={self.previous_box}, yolo={best_match_box}")
+                        self.yolo_jump_count += 1
+                        self.get_logger().warn(
+                            f"YOLO detection jump ({self.yolo_jump_count})! "
+                            f"IOU={current_iou:.2f}, prev={self.previous_box}, yolo={best_match_box}")
+                        # 连续多次"跳变"说明目标确实移动了，应该接受新检测
+                        if self.yolo_jump_count >= 3:
+                            self.get_logger().info("Accepting jumped YOLO detection after consecutive jumps")
+                            self.tracker = TrackerWrapper(
+                                tracker_type=self.TRACKER_TYPE,
+                                tracker_name=self.PYTRACKING_NAME,
+                                tracker_param=self.PYTRACKING_PARAM,
+                                nanotrack_backbone=self.NANOTRACK_BACKBONE,
+                                nanotrack_head=self.NANOTRACK_HEAD
+                            )
+                            if self.tracker.initialize(frame, best_match_box):
+                                self.kf.initialize(best_match_box)
+                                self.display_box = tuple(best_match_box)
+                                self.previous_box = self.display_box
+                                display_info, color = f"Re-initialized (jump accept)", (0, 255, 255)
+                            self.yolo_jump_count = 0
                     elif not ok or current_iou < self.IOU_RESET_THRESHOLD:
+                        self.yolo_jump_count = 0  # 正常检测，重置跳变计数
                         # 重新创建追踪器
                         self.tracker = TrackerWrapper(
                             tracker_type=self.TRACKER_TYPE,
@@ -992,10 +1041,14 @@ class AirSimTrackerNode(Node):
                             self.get_logger().error("Failed to re-initialize tracker")
                     # 如果IOU足够高，用YOLO结果校准卡尔曼滤波器
                     elif current_iou > self.IOU_CALIBRATE_THRESHOLD:
+                        self.yolo_jump_count = 0  # 正常校准，重置跳变计数
                         self.kf.correct(best_match_box)
                         self.previous_box = tuple(best_match_box)
                         display_info, color = "Calibrated", (255, 0, 255)
+                    else:
+                        self.yolo_jump_count = 0
                 else:  # 如果YOLO没有检测到目标 (best_match_box is None)
+                    self.yolo_jump_count = 0
                     self.yolo_lost += 1
                     self.get_logger().info(f"YOLO detection failed, lost count: {self.yolo_lost}/{self.LOST_MAX_COUNT}")
                     if self.yolo_lost >= self.LOST_MAX_COUNT:
@@ -1004,6 +1057,19 @@ class AirSimTrackerNode(Node):
                         self.previous_box = None
                         self.get_logger().warn("Target lost. Re-initializing detection.")
                         status_text_index = 3 # Target lost
+            else:
+                # 没有收到detection_ready信号，累加无信号计数
+                self.no_detection_frames += 1
+                # 如果长时间没有收到任何YOLO检测信号（TRT线程可能卡死），强制重置
+                no_detect_limit = self.LOST_MAX_COUNT * self.YOLO_INTERVAL * 3
+                if self.no_detection_frames > no_detect_limit:
+                    self.get_logger().warn(
+                        f"No YOLO detection signal for {self.no_detection_frames} frames "
+                        f"(limit={no_detect_limit}), forcing tracker reset...")
+                    self.tracker_initialized = False
+                    self.display_box = None
+                    self.previous_box = None
+                    self.no_detection_frames = 0
         t1 = time.perf_counter()
         print(f"Frame processed in {(t1 - t0)*1000:.2f} ms")
         # 3. 绘制信息并发布
