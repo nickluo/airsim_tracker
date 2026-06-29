@@ -9,7 +9,9 @@ import numpy as np
 import cosysairsim as airsim
 import os
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from scipy.spatial.transform import Rotation as R
+from .kalman_filter import KalmanFilter
 
 TrackerState = ['Detecting...', 'Target Found', 'Tracking...', 'Target Lost']
 
@@ -20,7 +22,7 @@ if pytracking_path not in sys.path:
     sys.path.insert(0, pytracking_path)
 
 # Import NanoTrack
-from nanotrack import NanoTracker_trt
+from nanotrack import NanoTracker_trt, TRT_LOGGER
 
 # ROS2 Imports
 import rclpy
@@ -30,6 +32,7 @@ from std_msgs.msg import Header
 from mavros_msgs.msg import StatusText
 from sensor_msgs.msg import Image, Imu
 from vision_msgs.msg import Detection2D, Detection2DArray, BoundingBox2D, ObjectHypothesisWithPose
+from nav_msgs.msg import Odometry
 from cv_bridge import CvBridge
 
 # PyTracking imports - Handle both ROS2 and standalone modes
@@ -84,48 +87,6 @@ shared_data = {
     "lock": threading.Lock(),
     "exit_event": threading.Event()
 }
-
-class KalmanFilter:
-    """一个简单的卡尔曼滤波器用于物体追踪"""
-    def __init__(self):
-        self.kf = cv2.KalmanFilter(6, 4)
-        # 状态向量: [x, y, w, h, vx, vy] (中心点x, y, 宽高, x方向速度, y方向速度)
-        self.kf.measurementMatrix = np.array([
-            [1, 0, 0, 0, 0, 0],
-            [0, 1, 0, 0, 0, 0],
-            [0, 0, 1, 0, 0, 0],
-            [0, 0, 0, 1, 0, 0]
-        ], np.float32)
-        self.kf.transitionMatrix = np.array([
-            [1, 0, 0, 0, 1, 0],
-            [0, 1, 0, 0, 0, 1],
-            [0, 0, 1, 0, 0, 0],
-            [0, 0, 0, 1, 0, 0],
-            [0, 0, 0, 0, 1, 0],
-            [0, 0, 0, 0, 0, 1]
-        ], np.float32)
-        self.kf.processNoiseCov = np.eye(6, dtype=np.float32) * 1e-2
-        self.kf.measurementNoiseCov = np.eye(4, dtype=np.float32) * 1e-1
-        self.kf.errorCovPost = np.eye(6, dtype=np.float32) * 1
-
-    def initialize(self, box):
-        """使用第一个检测框初始化滤波器"""
-        x, y, w, h = box
-        cx, cy = x + w / 2, y + h / 2
-        self.kf.statePost = np.array([cx, cy, w, h, 0, 0], np.float32)
-        self.kf.statePre = np.array([cx, cy, w, h, 0, 0], np.float32)
-
-    def predict(self):
-        """预测下一个状态"""
-        state = self.kf.predict()
-        cx, cy, w, h = state[0], state[1], state[2], state[3]
-        return int(cx - w / 2), int(cy - h / 2), int(w), int(h)
-
-    def correct(self, box):
-        """使用新的测量值校正状态"""
-        x, y, w, h = box
-        measurement = np.array([x + w / 2, y + h / 2, w, h], np.float32)
-        self.kf.correct(measurement)
 
 class TrackerWrapper:
     """统一的追踪器包装类，支持 CSRT、PyTracking 和 NanoTrack"""
@@ -301,7 +262,6 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
     
     try:
         print("TensorRT worker thread started.")
-        TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
         with open(engine_path, 'rb') as f, trt.Runtime(TRT_LOGGER) as runtime:
             engine = runtime.deserialize_cuda_engine(f.read())
         
@@ -414,17 +374,16 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
             process_flag = False
             local_frame = None
             local_roi_info = None
+            local_frame_id = None
             with shared_data["lock"]:
                 if shared_data["process_new_frame"]:
                     process_flag, local_frame = True, shared_data["frame_to_process"]
                     local_roi_info = shared_data["roi_info"]
+                    local_frame_id = shared_data.get("frame_id")
                     shared_data["idle"] = False
                     shared_data["process_new_frame"] = False
             
-            # print(f"TensorRT worker process_flag: {process_flag}, frame available: {local_frame is not None}, roi_info: {local_roi_info}")
             if process_flag and local_frame is not None:
-                t0 = time.perf_counter()
-                
                 all_target_boxes = []
                 all_target_scores = []
                 
@@ -441,35 +400,29 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                             all_target_boxes.append(box)
                             all_target_scores.append(score)
                     
-                    print(f"ROI Detections: {len(all_target_boxes)} targets found")
-                else:
-                    # 如果ROI检测失败或没有ROI，进行全图/切分检测
+                # 如果ROI检测未找到目标，进行全图/切分检测
+                if len(all_target_boxes) == 0:
+                    # 先尝试全图检测
+                    full_boxes, full_class_ids, full_scores = detect_on_image(local_frame)
+                    
+                    for box, cid, score in zip(full_boxes, full_class_ids, full_scores):
+                        if cid >= target_class_id:
+                            all_target_boxes.append(box)
+                            all_target_scores.append(score)
+                    
+                    # 如果全图检测仍然失败，切分图像检测
                     if len(all_target_boxes) == 0:
-                        # 先尝试全图检测
-                        full_boxes, full_class_ids, full_scores = detect_on_image(local_frame)
-                        
-                        for box, cid, score in zip(full_boxes, full_class_ids, full_scores):
-                            if cid >= target_class_id:
-                                all_target_boxes.append(box)
-                                all_target_scores.append(score)
-                        
-                        # print(f"Full-frame Detections: {len(all_target_boxes)} targets found")
-                        
-                        # 如果全图检测失败，切分图像检测
-                        if len(all_target_boxes) == 0:
-                            tiles = create_overlapping_tiles(local_frame, overlap_ratio=0.2)
-                            for tile_img, offset_x, offset_y in tiles:
-                                tile_boxes, tile_class_ids, tile_scores = detect_on_image(
-                                    tile_img, offset=(offset_x, offset_y))
-                                
-                                for box, cid, score in zip(tile_boxes, tile_class_ids, tile_scores):
-                                    if cid >= target_class_id:
-                                        all_target_boxes.append(box)
-                                        all_target_scores.append(score)
-                                if len(all_target_boxes) > 0:
-                                    break  # 一旦找到目标就停止切分检测
+                        tiles = create_overlapping_tiles(local_frame, overlap_ratio=0.2)
+                        for tile_img, offset_x, offset_y in tiles:
+                            tile_boxes, tile_class_ids, tile_scores = detect_on_image(
+                                tile_img, offset=(offset_x, offset_y))
                             
-                            # print(f"Tiled Detections: {len(all_target_boxes)} targets found")
+                            for box, cid, score in zip(tile_boxes, tile_class_ids, tile_scores):
+                                if cid >= target_class_id:
+                                    all_target_boxes.append(box)
+                                    all_target_scores.append(score)
+                            if len(all_target_boxes) > 0:
+                                break  # 一旦找到目标就停止切分检测
                 
                 # 选择置信度最高的检测结果
                 best_box = None
@@ -478,13 +431,14 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                     best_idx = np.argmax(all_target_scores)
                     best_box = all_target_boxes[best_idx]
                     best_score = all_target_scores[best_idx]
-                    print(f"Best detection: {best_box} with score {best_score:.3f}")
+                    # print(f"Best detection: {best_box} with score {best_score:.3f}")
                 
                 # t1 = time.perf_counter()
                 # print(f"YOLO processed in {(t1 - t0)*1000:.2f} ms")
                 
                 with shared_data["lock"]:
                     shared_data["new_detections"] = [best_box] if best_box else None
+                    shared_data["processed_frame_id"] = local_frame_id
                     shared_data["detection_ready"] = True
                     shared_data["roi_info"] = None  # 清除ROI信息
                     shared_data["idle"] = True
@@ -515,6 +469,9 @@ class AirSimTrackerNode(Node):
     def __init__(self):
         super().__init__('airsim_tracker_node')
 
+        self.client = airsim.MultirotorClient()
+        self.client.confirmConnection()
+
         # --- ROS2参数声明 ---
         self.declare_parameter('trt_engine_path', 'drone_int8.engine')
         self.declare_parameter('target_class_id', 2)
@@ -525,6 +482,7 @@ class AirSimTrackerNode(Node):
         self.declare_parameter('iou_calibrate_threshold', 0.6)
         self.declare_parameter('lost_max_count', 100)
         self.declare_parameter('show_video', True)
+        self.declare_parameter('enable_gimbal', True)
         
         # --- 新增追踪器相关参数 ---
         self.declare_parameter('tracker_type', 'csrt')  # 'csrt', 'pytracking', or 'nanotrack'
@@ -549,7 +507,8 @@ class AirSimTrackerNode(Node):
         self.IOU_CALIBRATE_THRESHOLD = self.get_parameter('iou_calibrate_threshold').get_parameter_value().double_value
         self.LOST_MAX_COUNT = self.get_parameter('lost_max_count').get_parameter_value().integer_value
         self.SHOW_VIDEO = self.get_parameter('show_video').get_parameter_value().bool_value
-        
+        self.ENABLE_GIMBAL = self.get_parameter('enable_gimbal').get_parameter_value().bool_value
+
         # --- 获取追踪器参数 ---
         self.TRACKER_TYPE = self.get_parameter('tracker_type').get_parameter_value().string_value
         self.PYTRACKING_NAME = self.get_parameter('pytracking_name').get_parameter_value().string_value
@@ -570,13 +529,23 @@ class AirSimTrackerNode(Node):
         self.status_text_publisher = self.create_publisher(StatusText, '/mavros/statustext/send', 10)
         self.tracker_state_publisher = self.create_publisher(Int8, '/fpv/tracker_state', 10)
         self.gimbal_publisher = self.create_publisher(Imu, '/fpv/gimbal', 10)
-        self.bridge = CvBridge()
+        # 订阅/fpv/odom话题获取无人机位姿
+        self.odom_sub = self.create_subscription(Odometry, '/fpv/odom', self.odometry_callback, rclpy.qos.QoSProfile(depth=1, reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT))
+        self.odom_history = deque(maxlen=100)
+        self.odom_lock = threading.Lock()
 
+        # 添加相机参数用于卡尔曼滤波器
+        self.declare_parameter('camera.fov_deg', 60.0)
+        self.declare_parameter('camera.width_px', 960)
+        self.fov = self.get_parameter("camera.fov_deg").get_parameter_value().double_value * np.pi / 180.0
+        self.cam_width_px = self.get_parameter("camera.width_px").get_parameter_value().integer_value
+        self.cam_focal_length = self.cam_width_px * 0.5 / np.tan(self.fov * 0.5)
+
+        self.bridge = CvBridge()
         self.input_shape = (1, 3, 640, 640)  # 默认YOLO输入尺寸，需根据实际模型调整
 
         self.running = False
         self.client = None
-        self.image_request = None
         
         self.gimbal_thread = None
         
@@ -622,7 +591,10 @@ class AirSimTrackerNode(Node):
             # --- 初始化追踪器和状态变量 ---
             self.last_status_text_index = -1
             self.tracker = None
-            self.kf = KalmanFilter()
+            self.kf = KalmanFilter(
+                focal_length=self.cam_focal_length,
+                img_center=(self.cam_width_px / 2, self.cam_width_px / 2)
+            )
             self.tracker_initialized = False
             self.display_box = None
             self.previous_box = None  # 用于跳变检测
@@ -630,6 +602,8 @@ class AirSimTrackerNode(Node):
             self.yolo_lost = 0
             self.no_detection_frames = 0  # 无检测信号帧计数
             self.yolo_jump_count = 0  # YOLO跳变连续计数
+            self.frame_buffer = []  # 历史帧缓存
+            self.frame_id_counter = 0
 
             # --- 启动 TensorRT 工作线程 ---
             self.trt_thread = threading.Thread(
@@ -641,8 +615,9 @@ class AirSimTrackerNode(Node):
             self.trt_thread.start()
 
             # --- 启动云台控制线程 ---
-            self.gimbal_thread = threading.Thread(target=self.gimbal_control_loop, daemon=True)
-            self.gimbal_thread.start()
+            if self.ENABLE_GIMBAL:
+                self.gimbal_thread = threading.Thread(target=self.gimbal_control_loop, daemon=True)
+                self.gimbal_thread.start()
 
             # --- 主处理循环的计时器 ---
             self.work_thread = threading.Thread(target=self.process, daemon=True)
@@ -653,17 +628,18 @@ class AirSimTrackerNode(Node):
                 text="Tracker Started"
             ))
 
-    def read_image_from_airsim(self):
+    def read_image_from_airsim(self, airsim_client, image_request):
         """从AirSim读取一帧图像"""
-        responses = self.client.simGetImages([self.image_request])
+        responses = airsim_client.simGetImages([image_request])
         response = responses[0]
         if response.image_data_uint8 and len(response.image_data_uint8) > 0:
+            ts = response.time_stamp * 1e-9 - 0.05  # 转换为秒
             img1d = np.frombuffer(response.image_data_uint8, dtype=np.uint8)
             img_bgr = img1d.reshape(response.height, response.width, 3)
             img_mono = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
             img_bgr = cv2.cvtColor(img_mono, cv2.COLOR_GRAY2BGR)
-            return img_bgr
-        return None
+            return img_bgr, ts
+        return None, 0.0
     
     def calculate_roi(self, box, img_shape, scale_factor=2.0, min_size=None):
         """计算ROI区域
@@ -735,6 +711,118 @@ class AirSimTrackerNode(Node):
         
         return pos_jump or size_jump
 
+    def get_active_tracker_type(self):
+        return getattr(self.tracker, 'tracker_type', self.TRACKER_TYPE)
+
+    def initialize_tracker_from_box(self, frame, box):
+        requested_type = self.TRACKER_TYPE.lower()
+        can_reuse_nanotrack = (
+            requested_type == 'nanotrack' and
+            self.tracker is not None and
+            getattr(self.tracker, 'tracker_type', None) == 'nanotrack'
+        )
+
+        if not can_reuse_nanotrack:
+            self.tracker = TrackerWrapper(
+                tracker_type=self.TRACKER_TYPE,
+                tracker_name=self.PYTRACKING_NAME,
+                tracker_param=self.PYTRACKING_PARAM,
+                nanotrack_backbone=self.NANOTRACK_BACKBONE,
+                nanotrack_head=self.NANOTRACK_HEAD
+            )
+
+        tracker = self.tracker
+        if tracker is None:
+            self.tracker_initialized = False
+            return False
+
+        if tracker.initialize(frame, box):
+            box_tuple = tuple(map(int, box))
+            self.display_box = box_tuple
+            self.previous_box = box_tuple
+            self.tracker_initialized = True
+            return True
+
+        self.tracker_initialized = False
+        return False
+
+    def catchup_tracker(self, historical_frame, catchup_frames, yolo_box):
+        """用历史帧初始化并对后续帧进行前向追踪以追平进度"""
+        if self.initialize_tracker_from_box(historical_frame, yolo_box):
+            for f in catchup_frames:
+                ok, t_box = self.tracker.update(f)
+                if ok and t_box is not None:
+                    t_box_tuple = tuple(map(int, t_box))
+                    self.display_box = t_box_tuple
+                    self.previous_box = self.display_box
+            return True
+        return False
+
+    def quat2rot_from_ned2enu(self, q_ned):
+        """
+        Converts a quaternion (or array of quaternions) from NED to ENU.
+        Assumes layout: [x, y, z, w]
+        """
+        # Ensure input is a numpy array
+        q_ned = np.asarray(q_ned)
+        r_ned = R.from_quat(q_ned)
+        
+        # R_N_E is the rotation from NED world to ENU world: 
+        # x_enu = y_ned, y_enu = x_ned, z_enu = -z_ned
+        r_N_E = R.from_matrix(np.array([
+            [0, 1, 0],
+            [1, 0, 0],
+            [0, 0, -1]
+        ]))
+        
+        # r_Bn_Be is the rotation from NED body frame to ENU body frame:
+        # x_enu_body = x_ned_body, y_enu_body = -y_ned_body, z_enu_body = -z_ned_body
+        r_Bn_Be = R.from_matrix(np.array([
+            [1, 0, 0],
+            [0, -1, 0],
+            [0, 0, -1]
+        ]))
+        
+        r_enu = r_N_E * r_ned * r_Bn_Be
+        return r_enu
+
+    def odometry_callback(self, msg):
+        """处理里程计信息，计算相机旋转矩阵"""
+        qx = msg.pose.pose.orientation.x
+        qy = msg.pose.pose.orientation.y
+        qz = msg.pose.pose.orientation.z
+        qw = msg.pose.pose.orientation.w
+
+        # odom 对应的时间戳
+        # ts = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        # if ts < 1.0: # 如果 odom 没时间戳，用当前时间
+        #     ts = self.get_clock().now().nanoseconds / 1e9
+        
+        ts = self.get_clock().now().nanoseconds / 1e9
+
+        if self.client is None:
+            return
+        info = self.client.simGetCameraInfo("0", "Copter")  # Ensure camera exists
+
+        # quat for [x, y, z, w] order
+        q_ned = np.array([info.pose.orientation.x_val, info.pose.orientation.y_val, info.pose.orientation.z_val, info.pose.orientation.w_val])
+        r_enu = self.quat2rot_from_ned2enu(q_ned)
+        
+        # current_pos = np.array([info.pose.position.y_val, info.pose.position.x_val, -info.pose.position.z_val])
+        R_cam = r_enu.as_matrix()
+        
+        # # 获取相机的 R_cam
+        # # 因为云台补偿了 pitch 和 roll，相机世界朝向只与无人机 yaw 相关
+        # r = R.from_quat([qx, qy, qz, qw])
+        # euler = r.as_euler('ZYX') # Yaw, Pitch, Roll
+        # yaw = euler[0]
+        
+        # # 构建相机相对于世界(ENU)的旋转矩阵 (Pitch=0, Roll=0)
+        # R_cam = R.from_euler('ZYX', [yaw, 0.0, 0.0]).as_matrix()
+            
+        with self.odom_lock:
+            self.odom_history.append((ts, R_cam))
+
     def process(self):
         # Initialize CUDA context for this thread if using NanoTrack
         if self.TRACKER_TYPE == 'nanotrack':
@@ -744,19 +832,14 @@ class AirSimTrackerNode(Node):
             print("CUDA context initialized for process thread")
         
         try:
-            if self.client is None:
-                self.client = airsim.MultirotorClient()
-                self.client.confirmConnection()
-                self.get_logger().info("Successfully connected to AirSim.")
-                self.image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
+            airsim_client = airsim.MultirotorClient()
+            airsim_client.confirmConnection()
+            self.get_logger().info("Successfully connected to AirSim.")
+            image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
             while not shared_data["exit_event"].is_set():
-                self.process_frame_callback()
+                self.process_frame_callback(airsim_client, image_request)
                 time.sleep(0.001) # Removed sleep to maximize frame rate, simGetImages is blocking anyway
         finally:
-            del self.client
-            self.client = None
-            del self.image_request
-            self.image_request = None
             # Clean up CUDA context
             if self.TRACKER_TYPE == 'nanotrack' and hasattr(self, 'cuda_ctx'):
                 self.cuda_ctx.pop()
@@ -878,9 +961,11 @@ class AirSimTrackerNode(Node):
                         self.gimbal_publisher.publish(gimbal_imu)
                     
                     
+                except KeyboardInterrupt:
+                    break
                 except Exception as e:
-                    print(f"Exception in gimbal control loop: {e}")
-                    # pass # Ignore transient errors
+                    self.get_logger().error(f"Error in gimbal control loop: {e}")
+                    time.sleep(1)
                 
                 time.sleep(0.0025) # 400Hz update rate
         except Exception as e:
@@ -892,11 +977,16 @@ class AirSimTrackerNode(Node):
             # Explicitly cleanup client
             gimbal_client = None
 
-    def process_frame_callback(self):
+    def process_frame_callback(self, airsim_client, image_request):
         """主回调函数，处理每一帧"""
-        frame = self.read_image_from_airsim()
+        frame, frame_ts = self.read_image_from_airsim(airsim_client, image_request)
         if frame is None:
             return
+            
+        # 防止重复帧或时间倒退导致卡尔曼滤波协方差坍缩
+        if hasattr(self, 'last_frame_ts') and frame_ts <= self.last_frame_ts:
+            return
+        self.last_frame_ts = frame_ts
         
         # Gimbal control moved to separate thread (gimbal_control_loop)
         
@@ -904,7 +994,36 @@ class AirSimTrackerNode(Node):
         status_text_index = -1 # Unknown
         self.frame_count += 1
         processed_frame = frame.copy()
-        # print(f'self.tracker_initialized {self.tracker_initialized}')
+        
+        self.frame_id_counter += 1
+        current_frame_id = self.frame_id_counter
+        
+        current_stamp = self.get_clock().now().to_msg()
+        current_stamp.sec = int(frame_ts)
+        current_stamp.nanosec = int((frame_ts - int(frame_ts)) * 1e9)
+
+        # 获取当前和历史的 R_cam
+        R_cam_at_frame = np.eye(3)
+        current_R_cam = np.eye(3)
+        with self.odom_lock:
+            if len(self.odom_history) > 0:
+                idx = np.argmin([abs(frame_ts - s[0]) for s in self.odom_history])
+                R_cam_at_frame = self.odom_history[idx][1]
+                current_R_cam = self.odom_history[-1][1]
+        
+        # 提前获取卡尔曼滤波的预测框，用于本帧的跳变检测和ROI生成
+        kf_pred_box_c = self.kf.predict_only(frame_ts, R_cam_at_frame)
+
+        # 维护缓存队列 (保存最新30帧)
+        self.frame_buffer.append({
+            'frame_id': current_frame_id,
+            'frame': processed_frame.copy(),
+            'tracker_box': self.display_box,
+            'kf_pred_box': kf_pred_box_c,
+            'stamp': current_stamp
+        })
+        if len(self.frame_buffer) > 30:
+            self.frame_buffer.pop(0)
 
         # 0. 检查TRT线程健康状态
         trt_dead = False
@@ -928,18 +1047,32 @@ class AirSimTrackerNode(Node):
             self.get_logger().info("TRT worker thread restarted.")
 
         # 1. 如果追踪器未初始化，则进行目标检测（全图->切分）
+        measurement_updated = False  # 在所有分支中初始化
+        kf_needs_reset = False       # 标志：是否发生了位置跳变需要重置KF
         if not self.tracker_initialized:
             display_info, color = "Detecting...", (255, 255, 0)
             status_text_index = 0 # Detecting
             with shared_data["lock"]:
                 if not shared_data["process_new_frame"]:
                     shared_data["frame_to_process"] = processed_frame.copy()
-                    shared_data["roi_info"] = None  # 不使用ROI
+                    shared_data["frame_id"] = current_frame_id
+                    
+                    # 即使追踪器未初始化，如果有KF预测，也可以用作ROI！
+                    if kf_pred_box_c is not None:
+                        min_size = (self.input_shape[3] // 2, self.input_shape[2] // 2)
+                        roi = self.calculate_roi(kf_pred_box_c, frame.shape, 
+                                                self.ROI_SCALE_FACTOR * 1.5, min_size)
+                        shared_data["roi_info"] = roi
+                    else:
+                        shared_data["roi_info"] = None  # 不使用ROI
+                        
                     shared_data["process_new_frame"] = True
 
+            yolo_frame_id = None
             with shared_data["lock"]:
                 if shared_data["detection_ready"]:
                     detections = shared_data["new_detections"]
+                    yolo_frame_id = shared_data.get("processed_frame_id")
                     shared_data["detection_ready"] = False  # 总是重置标志，即使没有检测结果
                     
                     if detections and len(detections) > 0:
@@ -948,39 +1081,48 @@ class AirSimTrackerNode(Node):
                         yolo_box = None
                         
                     if yolo_box is not None:
-                        # 创建新的追踪器包装器
-                        self.tracker = TrackerWrapper(
-                            tracker_type=self.TRACKER_TYPE,
-                            tracker_name=self.PYTRACKING_NAME,
-                            tracker_param=self.PYTRACKING_PARAM,
-                            nanotrack_backbone=self.NANOTRACK_BACKBONE,
-                            nanotrack_head=self.NANOTRACK_HEAD
-                        )
-                    
-                        # 初始化追踪器
-                        if self.tracker.initialize(processed_frame, yolo_box):
-                            self.kf.initialize(yolo_box)
-                            self.display_box = tuple(yolo_box)
-                            self.previous_box = self.display_box
-                            self.tracker_initialized = True
-                            self.yolo_lost = 0
-                            self.get_logger().info(f"Tracker initialized with {self.tracker.tracker_type} at: {yolo_box}")
-                            status_text_index = 1 # Target found
-                        else:
-                            self.get_logger().error(f"Failed to initialize {self.tracker.tracker_type} tracker")
-                            self.tracker = None
+                        # 找到历史帧进行补帧初始化
+                        historical_frame = None
+                        catchup_frames = []
+                        for i, item in enumerate(self.frame_buffer):
+                            if item['frame_id'] == yolo_frame_id:
+                                historical_frame = item['frame']
+                                catchup_frames = [f['frame'] for f in self.frame_buffer[i+1:]]
+                                break
+                        
+                        if historical_frame is not None:
+                            if self.catchup_tracker(historical_frame, catchup_frames, yolo_box):
+                                self.yolo_lost = 0
+                                self.tracker_initialized = True
+                                kf_needs_reset = True
+                                self.get_logger().info(f"Tracker initialized with {self.get_active_tracker_type()} at: {yolo_box} and caught up {len(catchup_frames)} frames")
+                                status_text_index = 1 # Target found
+                            else:
+                                self.get_logger().error(f"Failed to initialize {self.get_active_tracker_type()} tracker")
+                                self.tracker = None
         # 2. 如果追踪器已初始化，则进行追踪（ROI优先）
         else:
             ok = False  # 初始化ok变量，防止后续引用未定义
-            self.display_box = self.kf.predict()
+            measurement_updated = False  # 标志：本帧是否产生了有效的新测量
             if self.tracker is not None:
                 ok, tracker_box = self.tracker.update(processed_frame)
 
                 if ok and tracker_box is not None:
-                    # 检测跳变
+                    # 检测跳变，将 tracker_box 与 KF 预测位置对比
                     tracker_box_tuple = tuple(map(int, tracker_box))
-                    if self.is_box_jump(self.previous_box, tracker_box_tuple, 
-                                       self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO):
+                    
+                    jump_from_kf = True
+                    if kf_pred_box_c is not None:
+                        jump_from_kf = self.is_box_jump(kf_pred_box_c, tracker_box_tuple, 
+                                           self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                    
+                    jump_from_prev = True
+                    if self.previous_box is not None:
+                        jump_from_prev = self.is_box_jump(self.previous_box, tracker_box_tuple, 
+                                           self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                    
+                    # 只有当跟踪框既偏离了预测位置，又偏离了上一帧位置时，才判定为跳变失效
+                    if jump_from_kf and jump_from_prev:
                         self.get_logger().warn(f"Box jump detected! prev={self.previous_box}, curr={tracker_box_tuple}")
                         self.jump_counter = getattr(self, 'jump_counter', 0) + 1
                         
@@ -993,16 +1135,20 @@ class AirSimTrackerNode(Node):
                             self.jump_counter = 0
                             return
                         else:
-                            # 使用卡尔曼滤波器预测代替跳变的检测结果
+                            # 跳变抑制：不喂给KF，不更新display_box
                             self.get_logger().info(f"Using KF prediction instead of jumped bbox (counter={self.jump_counter})")
                             display_info, color = "KF Predict (Jump)", (0, 165, 255)
-                            # 不更新previous_box，保持上一次的
+                            # measurement_updated 保持 False
                     else:
                         self.jump_counter = 0  # 重置跳变计数
-                        self.kf.correct(tracker_box_tuple)
+                        self.display_box = tracker_box_tuple
                         self.previous_box = tracker_box_tuple
+                        # 保存原始 float 的追踪结果，避免整数截断引入量化噪声
+                        self._raw_tracker_box = tuple(tracker_box)  # (x, y, w, h) float
+                        measurement_updated = True  # 有效新测量
                         display_info, color = f"Tracking ({self.tracker.tracker_type})", (0, 255, 0)
                 else:
+                    # 追踪丢失，不喂给KF
                     display_info, color = "Predicting", (0, 165, 255)
                 status_text_index = 2 # Tracking
             else:
@@ -1014,20 +1160,27 @@ class AirSimTrackerNode(Node):
                     if not shared_data["process_new_frame"]:
                         # 计算ROI区域
                         min_size = (self.input_shape[3] // 2, self.input_shape[2] // 2)  # 最小为模型输入的一半
-                        roi = self.calculate_roi(self.display_box, frame.shape, 
-                                                self.ROI_SCALE_FACTOR, min_size)
+                        roi_base_box = kf_pred_box_c if kf_pred_box_c is not None else self.display_box
+                        if roi_base_box is not None:
+                            roi = self.calculate_roi(roi_base_box, frame.shape, 
+                                                    self.ROI_SCALE_FACTOR, min_size)
+                        else:
+                            roi = None
                         
                         shared_data["frame_to_process"] = processed_frame.copy()
+                        shared_data["frame_id"] = current_frame_id
                         shared_data["roi_info"] = roi
                         shared_data["process_new_frame"] = True
             
             # 检查YOLO检测结果
             yolo_detections = None
+            yolo_frame_id = None
             detection_was_ready = False
             with shared_data["lock"]:
                 if shared_data["detection_ready"]:
                     detection_was_ready = True
                     yolo_detections = shared_data["new_detections"]
+                    yolo_frame_id = shared_data.get("processed_frame_id")
                     shared_data["detection_ready"] = False  # 总是重置标志
 
             if detection_was_ready:
@@ -1039,56 +1192,67 @@ class AirSimTrackerNode(Node):
                     best_match_box = None
                 
                 if best_match_box:
-                    current_iou = iou(self.display_box, best_match_box)
+                    # 获取历史帧对应的tracker_box以计算正确的IOU
+                    historical_frame = None
+                    historical_tracker_box = None
+                    historical_kf_pred_box = None
+                    catchup_frames = []
+                    for i, item in enumerate(self.frame_buffer):
+                        if item['frame_id'] == yolo_frame_id:
+                            historical_frame = item['frame']
+                            historical_tracker_box = item['tracker_box']
+                            historical_kf_pred_box = item.get('kf_pred_box')
+                            catchup_frames = [f['frame'] for f in self.frame_buffer[i+1:]]
+                            break
+                    
+                    # 用历史框计算IOU，如果没找到则回退用当前框
+                    current_iou = 0.0
+                    ref_box_for_iou = historical_tracker_box if historical_tracker_box is not None else self.display_box
+                    if ref_box_for_iou is not None:
+                        current_iou = iou(ref_box_for_iou, best_match_box)
                     
                     # 检查YOLO检测结果是否有严重跳变（可能检测到了其他物体）
-                    yolo_jump = self.is_box_jump(self.previous_box, tuple(best_match_box),
-                                                  self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                    ref_box_for_jump_kf = historical_kf_pred_box
+                    ref_box_for_jump_prev = historical_tracker_box if historical_tracker_box is not None else self.previous_box
+                    
+                    yolo_jump_kf = True
+                    if ref_box_for_jump_kf is not None:
+                        yolo_jump_kf = self.is_box_jump(ref_box_for_jump_kf, tuple(best_match_box),
+                                                      self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                                                      
+                    yolo_jump_prev = True
+                    if ref_box_for_jump_prev is not None:
+                        yolo_jump_prev = self.is_box_jump(ref_box_for_jump_prev, tuple(best_match_box),
+                                                      self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                                                      
+                    yolo_jump = yolo_jump_kf and yolo_jump_prev
                     
                     if yolo_jump and current_iou < self.IOU_CALIBRATE_THRESHOLD:
                         self.yolo_jump_count += 1
                         self.get_logger().warn(
                             f"YOLO detection jump ({self.yolo_jump_count})! "
-                            f"IOU={current_iou:.2f}, prev={self.previous_box}, yolo={best_match_box}")
+                            f"IOU={current_iou:.2f}, prev={ref_box_for_jump_prev}, yolo={best_match_box}")
                         # 连续多次"跳变"说明目标确实移动了，应该接受新检测
                         if self.yolo_jump_count >= 3:
                             self.get_logger().info("Accepting jumped YOLO detection after consecutive jumps")
-                            self.tracker = TrackerWrapper(
-                                tracker_type=self.TRACKER_TYPE,
-                                tracker_name=self.PYTRACKING_NAME,
-                                tracker_param=self.PYTRACKING_PARAM,
-                                nanotrack_backbone=self.NANOTRACK_BACKBONE,
-                                nanotrack_head=self.NANOTRACK_HEAD
-                            )
-                            if self.tracker.initialize(frame, best_match_box):
-                                self.kf.initialize(best_match_box)
-                                self.display_box = tuple(best_match_box)
-                                self.previous_box = self.display_box
-                                display_info, color = f"Re-initialized (jump accept)", (0, 255, 255)
+                            if historical_frame is not None:
+                                if self.catchup_tracker(historical_frame, catchup_frames, best_match_box):
+                                    display_info, color = f"Re-initialized (jump accept)", (0, 255, 255)
+                                    kf_needs_reset = True
                             self.yolo_jump_count = 0
                     elif not ok or current_iou < self.IOU_RESET_THRESHOLD:
                         self.yolo_jump_count = 0  # 正常检测，重置跳变计数
-                        # 重新创建追踪器
-                        self.tracker = TrackerWrapper(
-                            tracker_type=self.TRACKER_TYPE,
-                            tracker_name=self.PYTRACKING_NAME,
-                            tracker_param=self.PYTRACKING_PARAM,
-                            nanotrack_backbone=self.NANOTRACK_BACKBONE,
-                            nanotrack_head=self.NANOTRACK_HEAD
-                        )
-                        if self.tracker.initialize(frame, best_match_box):
-                            self.kf.initialize(best_match_box)
-                            self.display_box = tuple(best_match_box)
-                            self.previous_box = self.display_box
-                            display_info, color = f"Re-initialized ({self.tracker.tracker_type})", (0, 255, 255)
-                        else:
-                            self.get_logger().error("Failed to re-initialize tracker")
-                    # 如果IOU足够高，用YOLO结果校准卡尔曼滤波器
+                        # 重新初始化追踪器；NanoTrack会复用已加载的TensorRT引擎
+                        if historical_frame is not None:
+                            if self.catchup_tracker(historical_frame, catchup_frames, best_match_box):
+                                display_info, color = f"Re-initialized ({self.get_active_tracker_type()})", (0, 255, 255)
+                                kf_needs_reset = True
+                            else:
+                                self.get_logger().error("Failed to re-initialize tracker")
+                    # 如果IOU足够高，不需要覆盖当前追踪框，避免引入滞后
                     elif current_iou > self.IOU_CALIBRATE_THRESHOLD:
                         self.yolo_jump_count = 0  # 正常校准，重置跳变计数
-                        self.kf.correct(best_match_box)
-                        self.previous_box = tuple(best_match_box)
-                        display_info, color = "Calibrated", (255, 0, 255)
+                        display_info, color = "YOLO Confirmed", (255, 0, 0)
                     else:
                         self.yolo_jump_count = 0
                 else:  # 如果YOLO没有检测到目标 (best_match_box is None)
@@ -1114,13 +1278,52 @@ class AirSimTrackerNode(Node):
                     self.display_box = None
                     self.previous_box = None
                     self.no_detection_frames = 0
+        # 更新当前帧在缓存中的tracker_box，以备未来YOLO参考
+        if len(self.frame_buffer) > 0:
+            self.frame_buffer[-1]['tracker_box'] = self.display_box
+
         # t1 = time.perf_counter()
         # print(f"Frame processed in {(t1 - t0)*1000:.2f} ms")
-        # 3. 绘制信息并发布
+        # 3. 更新卡尔曼滤波，绘制信息并发布
+        realtime_box = None
         if self.display_box:
             cv2.rectangle(processed_frame, self.display_box, color, 2, 1)
+
+            # R_cam 已经在开始时获取过了
+            
+            # 如果追踪器刚被 YOLO 强行拉回（发生跳变或重新初始化），则重置 KF 以清空错误的旧速度
+            if kf_needs_reset:
+                rx, ry, rw, rh = self.display_box
+                cx = rx + rw / 2.0
+                cy = ry + rh / 2.0
+                self.kf.initialize((cx, cy, rw, rh), frame_ts, R_cam_at_frame)
+                self.get_logger().info("Kalman Filter re-initialized due to tracker catchup.")
+            # 否则，仅在本帧产生了有效新测量时，才用 update 校正滤波器
+            elif measurement_updated:
+                # 使用原始 float 追踪结果，避免整数量化噪声
+                rx, ry, rw, rh = self._raw_tracker_box
+                cx = rx + rw / 2.0
+                cy = ry + rh / 2.0
+                self.kf.update((cx, cy, rw, rh), frame_ts, R_cam_at_frame)
+            
+            # 用 predict_only 查询实时位置（不修改滤波器状态和历史）
+            current_time = self.get_clock().now().nanoseconds / 1e9
+            realtime_box_c = self.kf.predict_only(current_time, current_R_cam)
+            
+            # 在图像上画出实时预测框（红色）
+            if realtime_box_c is not None:
+                rt_cx, rt_cy, rt_w, rt_h = realtime_box_c
+                rt_x = rt_cx - rt_w / 2.0
+                rt_y = rt_cy - rt_h / 2.0
+                realtime_box = (int(rt_x), int(rt_y), int(rt_w), int(rt_h))
+                
+                # 绘制实时的红色预测框
+                x1, y1 = int(rt_x), int(rt_y)
+                x2, y2 = int(rt_x + rt_w), int(rt_y + rt_h)
+                cv2.rectangle(processed_frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                cv2.putText(processed_frame, "Real-Time Pred", (x1, max(20, y1-10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
         
-        self.publish_detections(self.display_box)
+        self.publish_detections(realtime_box, current_stamp)
 
         if self.last_status_text_index != status_text_index and status_text_index >= 0:
             status_msg = StatusText()
@@ -1132,18 +1335,23 @@ class AirSimTrackerNode(Node):
 
         cv2.putText(processed_frame, display_info, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
         
-        # 发布图像消息
+        # 发布图像消息，确保时间戳一致
         # print('Publishing image frame...')
-        self.image_publisher.publish(self.bridge.cv2_to_imgmsg(processed_frame, "bgr8"))   
+        img_msg = self.bridge.cv2_to_imgmsg(processed_frame, "bgr8")
+        img_msg.header.stamp = current_stamp
+        img_msg.header.frame_id = "camera_frame"
+        self.image_publisher.publish(img_msg)   
 
-    def publish_detections(self, box):
+    def publish_detections(self, box, timestamp=None):
         """发布检测到的边界框"""
         # detection_array = Detection2DArray()
-        # detection_array.header.stamp = self.get_clock().now().to_msg()
+        # detection_array.header.stamp = timestamp if timestamp else self.get_clock().now().to_msg()
         # detection_array.header.frame_id = "camera_frame" # 或者其他合适的frame id
 
         detection = Detection2D()
-        detection.header.stamp = self.get_clock().now().to_msg()
+        detection.header.stamp = timestamp if timestamp else self.get_clock().now().to_msg()
+        # print(f'timestamp: {detection.header.stamp}, now: {time.time()}')
+        print(f'delta time = {time.time() - (detection.header.stamp.sec + detection.header.stamp.nanosec * 1e-9)}')
         if (box is None):
             detection.header.frame_id = ""
         else:

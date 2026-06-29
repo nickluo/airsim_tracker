@@ -13,7 +13,7 @@ def generate_launch_description():
     pkg_share_path = get_package_share_directory('airsim_tracker')
     
     # 构建模型文件的默认路径
-    default_engine_path = os.path.join(pkg_share_path, 'models', 'balloon_int8.engine')
+    default_engine_path = os.path.join(pkg_share_path, 'models', 'balloon_modelopt_int8.engine')
 
     default_nanotrack_backbone_path = os.path.join(pkg_share_path, 'models', 'nanotrack_backbone_fp16.engine')
     default_nanotrack_head_path = os.path.join(pkg_share_path, 'models', 'nanotrack_head_fp16.engine')
@@ -46,7 +46,7 @@ def generate_launch_description():
     
     declare_yolo_conf_threshold_arg = DeclareLaunchArgument(
         'yolo_conf_threshold',
-        default_value='0.2',
+        default_value='0.4',
         description='Confidence threshold for YOLO detection.'
     )
     
@@ -54,6 +54,12 @@ def generate_launch_description():
         'show_video',
         default_value='True',
         description='Set to "False" to disable the OpenCV display window.'
+    )
+
+    declare_gimbal_arg = DeclareLaunchArgument(
+        'enable_gimbal',
+        default_value='False',
+        description='Set to "True" to use gimbal, "False" to use strapdown mode.'
     )
     
     # --- 新增追踪器相关参数 ---
@@ -87,6 +93,7 @@ def generate_launch_description():
             'target_class_id': LaunchConfiguration('target_class_id'),
             'yolo_conf_threshold': LaunchConfiguration('yolo_conf_threshold'),
             'show_video': LaunchConfiguration('show_video'),
+            'enable_gimbal': LaunchConfiguration('enable_gimbal'),
             'tracker_type': LaunchConfiguration('tracker_type'),
             'nanotrack_backbone': LaunchConfiguration('nanotrack_backbone'),
             'nanotrack_head': LaunchConfiguration('nanotrack_head'),
@@ -94,9 +101,9 @@ def generate_launch_description():
             'pytracking_param': LaunchConfiguration('pytracking_param'),
             'yolo_nms_threshold': 0.4,
             'yolo_interval': 2,
-            'iou_reset_threshold': 0.3,
-            'iou_calibrate_threshold': 0.6,
-            'lost_max_count': 30,
+            'iou_reset_threshold': 0.4,
+            'iou_calibrate_threshold': 0.8,
+            'lost_max_count': 5,
         }]
     )
 
@@ -108,6 +115,7 @@ def generate_launch_description():
         declare_target_class_id_arg,
         declare_yolo_conf_threshold_arg,
         declare_show_video_arg,
+        declare_gimbal_arg,
         declare_tracker_type_arg,
         declare_pytracking_name_arg,
         declare_pytracking_param_arg,

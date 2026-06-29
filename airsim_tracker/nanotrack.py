@@ -4,6 +4,8 @@ import pycuda.driver as cuda
 import numpy as np
 import cv2
 
+TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
+
 def corner2center(corner):
     """ convert (x1, y1, x2, y2) to (cx, cy, w, h)
     Args:
@@ -20,7 +22,7 @@ def corner2center(corner):
 
 class TrtEngine:
     def __init__(self, engine_path):
-        self.logger = trt.Logger(trt.Logger.WARNING)
+        self.logger = TRT_LOGGER
         with open(engine_path, 'rb') as f, trt.Runtime(self.logger) as runtime:
             self.engine = runtime.deserialize_cuda_engine(f.read())
         

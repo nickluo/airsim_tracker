@@ -15,7 +15,7 @@ vehicle_name = "TargetDrone"
 
 movement_test = True  # 是否进行运动测试
 movement_radius = 30.0  # 圆周半径（米）
-movement_speed = 5.0  # 目标无人机的移动速度（米/秒）
+movement_speed = 10.0  # 目标无人机的移动速度（米/秒）
 
 print(f"控制无人机: {vehicle_name}")
 
