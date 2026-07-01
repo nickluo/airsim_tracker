@@ -9,20 +9,20 @@ import numpy as np
 import cosysairsim as airsim
 import os
 import sys
-from collections import OrderedDict, deque
+from collections import deque
 from scipy.spatial.transform import Rotation as R
 from .kalman_filter import KalmanFilter
 
 TrackerState = ['Detecting...', 'Target Found', 'Tracking...', 'Target Lost']
 
-# Add pytracking to path
+# Ensure package dir is on sys.path for sibling module imports
 current_dir = os.path.dirname(__file__)
-pytracking_path = os.path.join(current_dir)  # pytracking is in the same directory
-if pytracking_path not in sys.path:
-    sys.path.insert(0, pytracking_path)
+if current_dir not in sys.path:
+    sys.path.insert(0, current_dir)
 
-# Import NanoTrack
+# Import NanoTrack + DCF fusion
 from nanotrack import NanoTracker_trt, TRT_LOGGER
+from dcf_tracker import NanoDcfTracker
 
 # ROS2 Imports
 import rclpy
@@ -34,46 +34,6 @@ from sensor_msgs.msg import Image, Imu
 from vision_msgs.msg import Detection2D, Detection2DArray, BoundingBox2D, ObjectHypothesisWithPose
 from nav_msgs.msg import Odometry
 from cv_bridge import CvBridge
-
-# PyTracking imports - Handle both ROS2 and standalone modes
-PYTRACKING_AVAILABLE = False
-try:
-    # Method 1: Try to add the package directory to Python path
-    import rclpy
-    from ament_index_python.packages import get_package_share_directory
-    
-    # Get the package install directory
-    pkg_dir = get_package_share_directory('airsim_tracker')
-    # Construct path to the source directory (where pytracking actually is)
-    # Since we're using --symlink-install, the source should be linked
-    
-    # Method 2: Find the actual airsim_tracker module location
-    import airsim_tracker
-    module_path = os.path.dirname(airsim_tracker.__file__)
-    pytracking_path = module_path
-    
-    # Add to Python path
-    if pytracking_path not in sys.path:
-        sys.path.insert(0, pytracking_path)
-    
-    # Now try to import
-    from pytracking.evaluation import Tracker
-    PYTRACKING_AVAILABLE = True
-    print(f"PyTracking successfully imported (path: {pytracking_path})")
-    
-except Exception as e:
-    try:
-        # Fallback: try direct path method
-        current_dir = os.path.dirname(__file__)
-        if current_dir not in sys.path:
-            sys.path.insert(0, current_dir)
-        from pytracking.evaluation import Tracker
-        PYTRACKING_AVAILABLE = True
-        print(f"PyTracking successfully imported from fallback path: {current_dir}")
-    except ImportError as e2:
-        PYTRACKING_AVAILABLE = False
-        print(f"Warning: PyTracking not available - {e2}. Only CSRT tracker will be supported.")
-        print(f"Original error was: {e}")
 
 # --- Shared Data for Threading ---
 # 用于线程间通信的共享数据结构
@@ -89,133 +49,46 @@ shared_data = {
 }
 
 class TrackerWrapper:
-    """统一的追踪器包装类，支持 CSRT、PyTracking 和 NanoTrack"""
-    def __init__(self, tracker_type='csrt', tracker_name=None, tracker_param=None, 
-                 nanotrack_backbone=None, nanotrack_head=None):
-        self.tracker_type = tracker_type.lower()
-        self.tracker = None
+    """追踪器包装类。运行时只使用 NanoTrack + 灰度 DCF 融合（NanoDcfTracker）：
+    NanoTrack 提供鲁棒的框与尺度，DCF 提供低抖动的中心。CSRT/PyTracking 已从运行时移除。"""
+    def __init__(self, nanotrack_backbone=None, nanotrack_head=None,
+                 enable_dcf=True, dcf_learning_rate=0.01, dcf_psr_thresh=5.0,
+                 dcf_lambda=1e-4, dcf_fixed_template=True):
+        self.tracker_type = 'nanotrack'
         self.initialized = False
+        if not nanotrack_backbone or not nanotrack_head:
+            raise ValueError("NanoTrack backbone and head engine paths are required.")
+        print(f"Initializing NanoTrack+DCF tracker (enable_dcf={enable_dcf}, "
+              f"fixed_template={dcf_fixed_template}, lambda={dcf_lambda}): "
+              f"backbone={nanotrack_backbone}, head={nanotrack_head}")
+        self.tracker = NanoDcfTracker(
+            nanotrack_backbone, nanotrack_head,
+            enable_dcf=enable_dcf,
+            learning_rate=dcf_learning_rate,
+            psr_thresh=dcf_psr_thresh,
+            lambda_reg=dcf_lambda,
+            fixed_template=dcf_fixed_template)
 
-        print(f"Requested tracker type: {self.tracker_type} PYTRACKING_AVAILABLE={PYTRACKING_AVAILABLE} ")
-        
-        if self.tracker_type == 'csrt':
-            # OpenCV CSRT tracker
-            self.tracker = cv2.TrackerCSRT_create()
-        elif self.tracker_type == 'pytracking' and PYTRACKING_AVAILABLE:
-            # PyTracking tracker
-            if tracker_name is None or tracker_param is None:
-                # Default to dimp18 if not specified
-                tracker_name = 'dimp'
-                tracker_param = 'dimp18'
-            try:
-                print(f"Initializing PyTracking tracker: {tracker_name}_{tracker_param}")
-                self.tracker = Tracker(tracker_name, tracker_param)
-                self.pytracker = self.tracker.create_tracker_instance()
-            except Exception as e:
-                print(f"Failed to initialize PyTracking tracker {tracker_name}_{tracker_param}: {e}")
-                print("Falling back to CSRT tracker")
-                self.tracker_type = 'csrt'
-                self.tracker = cv2.TrackerCSRT_create()
-        elif self.tracker_type == 'nanotrack':
-            # NanoTrack tracker
-            if nanotrack_backbone is None or nanotrack_head is None:
-                print("NanoTrack requires backbone and head engine paths. Falling back to CSRT.")
-                self.tracker_type = 'csrt'
-                self.tracker = cv2.TrackerCSRT_create()
-            else:
-                try:
-                    print(f"Initializing NanoTrack tracker with backbone: {nanotrack_backbone}, head: {nanotrack_head}")
-                    self.tracker = NanoTracker_trt(nanotrack_backbone, nanotrack_head)
-                except Exception as e:
-                    print(f"Failed to initialize NanoTrack tracker: {e}")
-                    print("Falling back to CSRT tracker")
-                    self.tracker_type = 'csrt'
-                    self.tracker = cv2.TrackerCSRT_create()
-        else:
-            # Fallback to CSRT
-            print(f"Tracker type '{tracker_type}' not available. Falling back to CSRT.")
-            self.tracker_type = 'csrt'
-            self.tracker = cv2.TrackerCSRT_create()
-    
     def initialize(self, frame, bbox):
         """初始化追踪器"""
-        if self.tracker_type == 'csrt':
-            success = self.tracker.init(frame, tuple(bbox))
-            self.initialized = success
-            return success
-        elif self.tracker_type == 'pytracking':
-            try:
-                if self.pytracker:
-                    # PyTracking expects init_bbox in OrderedDict format
-                    init_info = {
-                        'init_bbox': OrderedDict({1: bbox}),
-                        'init_object_ids': [1],
-                        'object_ids': [1],
-                        'sequence_object_ids': [1]
-                    }
-                    out = self.pytracker.initialize(frame, init_info)
-                    self.initialized = True
-                    return True
-                else:
-                    # Fallback method for older PyTracking versions
-                    self.initialized = True
-                    return True
-            except Exception as e:
-                print(f"PyTracking initialization failed: {e}")
-                self.initialized = False
-                return False
-        elif self.tracker_type == 'nanotrack':
-            try:
-                # NanoTrack expects bbox in [x, y, w, h] format
-                self.tracker.init(frame, list(bbox))
-                self.initialized = True
-                return True
-            except Exception as e:
-                print(f"NanoTrack initialization failed: {e}")
-                self.initialized = False
-                return False
-        return False
-    
+        try:
+            self.tracker.init(frame, bbox)
+            self.initialized = True
+            return True
+        except Exception as e:
+            print(f"Tracker initialization failed: {e}")
+            self.initialized = False
+            return False
+
     def update(self, frame):
-        """更新追踪器"""
+        """更新追踪器，返回 (ok, bbox)"""
         if not self.initialized:
             return False, None
-        
-        if self.tracker_type == 'csrt':
-            success, bbox = self.tracker.update(frame)
-            return success, bbox
-        elif self.tracker_type == 'pytracking':
-            try:
-                if self.pytracker:
-                    # PyTracking tracking
-                    info = OrderedDict()
-                    info['sequence_object_ids'] = [1]
-                    out = self.pytracker.track(frame, info)
-                    
-                    if 'target_bbox' in out and 1 in out['target_bbox']:
-                        bbox = out['target_bbox'][1]
-                        return True, bbox
-                    else:
-                        return False, None
-                else:
-                    return False, None
-            except Exception as e:
-                print(f"PyTracking update failed: {e}")
-                return False, None
-        elif self.tracker_type == 'nanotrack':
-            try:
-                result = self.tracker.track(frame)
-                if result and 'bbox' in result:
-                    # NanoTrack returns bbox in [cx-w/2, cy-h/2, w, h] format
-                    bbox = result['bbox']
-                    # Convert to tuple for consistency
-                    return True, tuple(bbox)
-                else:
-                    return False, None
-            except Exception as e:
-                print(f"NanoTrack update failed: {e}")
-                return False, None
-        return False, None
+        try:
+            return self.tracker.update(frame)
+        except Exception as e:
+            print(f"Tracker update failed: {e}")
+            return False, None
 
 def iou(boxA, boxB):
     """计算两个边界框的交并比 (Intersection over Union)"""
@@ -485,11 +358,15 @@ class AirSimTrackerNode(Node):
         self.declare_parameter('enable_gimbal', True)
         
         # --- 新增追踪器相关参数 ---
-        self.declare_parameter('tracker_type', 'csrt')  # 'csrt', 'pytracking', or 'nanotrack'
-        self.declare_parameter('pytracking_name', 'dimp')  # PyTracking tracker name
-        self.declare_parameter('pytracking_param', 'dimp18')  # PyTracking parameter file
+        self.declare_parameter('tracker_type', 'nanotrack')  # 运行时追踪器：NanoTrack（+ 可选灰度 DCF 融合）
         self.declare_parameter('nanotrack_backbone', 'nanotrack_backbone_fp32.engine')  # NanoTrack backbone engine
         self.declare_parameter('nanotrack_head', 'nanotrack_head_fp32.engine')  # NanoTrack head engine
+        # --- DCF（灰度相关滤波）融合参数 ---
+        self.declare_parameter('enable_dcf', True)  # 融合灰度 DCF，得到稳定低抖动的中心
+        self.declare_parameter('dcf_fixed_template', True)  # True=仅初始化/重锚定时学习模板，跟踪时不更新（最稳定）
+        self.declare_parameter('dcf_learning_rate', 0.01)  # DCF 在线学习率（仅 fixed_template=False 时生效）
+        self.declare_parameter('dcf_lambda', 1e-4)  # DCF 滤波器正则化 λ，防止过拟合噪声
+        self.declare_parameter('dcf_psr_thresh', 5.0)  # DCF 峰旁信噪比阈值，低于则重新锚定
         
         # --- 新增检测增强参数 ---
         self.declare_parameter('roi_scale_factor', 2.0)  # ROI区域扩展倍数
@@ -511,10 +388,13 @@ class AirSimTrackerNode(Node):
 
         # --- 获取追踪器参数 ---
         self.TRACKER_TYPE = self.get_parameter('tracker_type').get_parameter_value().string_value
-        self.PYTRACKING_NAME = self.get_parameter('pytracking_name').get_parameter_value().string_value
-        self.PYTRACKING_PARAM = self.get_parameter('pytracking_param').get_parameter_value().string_value
         self.NANOTRACK_BACKBONE = self.get_parameter('nanotrack_backbone').get_parameter_value().string_value
         self.NANOTRACK_HEAD = self.get_parameter('nanotrack_head').get_parameter_value().string_value
+        self.ENABLE_DCF = self.get_parameter('enable_dcf').get_parameter_value().bool_value
+        self.DCF_FIXED_TEMPLATE = self.get_parameter('dcf_fixed_template').get_parameter_value().bool_value
+        self.DCF_LEARNING_RATE = self.get_parameter('dcf_learning_rate').get_parameter_value().double_value
+        self.DCF_LAMBDA = self.get_parameter('dcf_lambda').get_parameter_value().double_value
+        self.DCF_PSR_THRESH = self.get_parameter('dcf_psr_thresh').get_parameter_value().double_value
         
         # --- 获取检测增强参数 ---
         self.ROI_SCALE_FACTOR = self.get_parameter('roi_scale_factor').get_parameter_value().double_value
@@ -555,8 +435,7 @@ class AirSimTrackerNode(Node):
 
         # --- 日志追踪器信息 ---
         self.get_logger().info(f"Using tracker type: {self.TRACKER_TYPE}")
-        if self.TRACKER_TYPE == 'pytracking':
-            self.get_logger().info(f"PyTracking config: {self.PYTRACKING_NAME}_{self.PYTRACKING_PARAM}")
+        self.get_logger().info(f"Grayscale DCF fusion: {'enabled' if self.ENABLE_DCF else 'disabled'}")
     
     def tracker_trigger_callback(self, msg):
         """接收追踪器触发信号的回调函数"""
@@ -724,11 +603,13 @@ class AirSimTrackerNode(Node):
 
         if not can_reuse_nanotrack:
             self.tracker = TrackerWrapper(
-                tracker_type=self.TRACKER_TYPE,
-                tracker_name=self.PYTRACKING_NAME,
-                tracker_param=self.PYTRACKING_PARAM,
                 nanotrack_backbone=self.NANOTRACK_BACKBONE,
-                nanotrack_head=self.NANOTRACK_HEAD
+                nanotrack_head=self.NANOTRACK_HEAD,
+                enable_dcf=self.ENABLE_DCF,
+                dcf_fixed_template=self.DCF_FIXED_TEMPLATE,
+                dcf_learning_rate=self.DCF_LEARNING_RATE,
+                dcf_lambda=self.DCF_LAMBDA,
+                dcf_psr_thresh=self.DCF_PSR_THRESH
             )
 
         tracker = self.tracker

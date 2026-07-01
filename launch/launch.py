@@ -11,7 +11,7 @@ def generate_launch_description():
     """
     # 获取包的共享目录路径
     pkg_share_path = get_package_share_directory('airsim_tracker')
-    
+
     # 构建模型文件的默认路径
     default_engine_path = os.path.join(pkg_share_path, 'models', 'balloon_modelopt_int8.engine')
 
@@ -31,25 +31,25 @@ def generate_launch_description():
         default_value=default_nanotrack_backbone_path,
         description='Path to the NanoTrack backbone engine file.'
     )
-    
+
     declare_nanotrack_head_arg = DeclareLaunchArgument(
         'nanotrack_head',
         default_value=default_nanotrack_head_path,
         description='Path to the NanoTrack head engine file.'
     )
-    
+
     declare_target_class_id_arg = DeclareLaunchArgument(
         'target_class_id',
         default_value='0',
         description='The class ID of the target to track.'
     )
-    
+
     declare_yolo_conf_threshold_arg = DeclareLaunchArgument(
         'yolo_conf_threshold',
-        default_value='0.4',
+        default_value='0.3',
         description='Confidence threshold for YOLO detection.'
     )
-    
+
     declare_show_video_arg = DeclareLaunchArgument(
         'show_video',
         default_value='True',
@@ -61,24 +61,30 @@ def generate_launch_description():
         default_value='False',
         description='Set to "True" to use gimbal, "False" to use strapdown mode.'
     )
-    
-    # --- 新增追踪器相关参数 ---
+
+    # --- 追踪器相关参数 ---
     declare_tracker_type_arg = DeclareLaunchArgument(
         'tracker_type',
         default_value='nanotrack',
-        description='Type of tracker to use: csrt, pytracking, or nanotrack'
+        description='Runtime tracker: NanoTrack fused with the grayscale DCF.'
     )
-    
-    declare_pytracking_name_arg = DeclareLaunchArgument(
-        'pytracking_name',
-        default_value='dimp',
-        description='PyTracking tracker name (e.g., dimp)'
+
+    declare_enable_dcf_arg = DeclareLaunchArgument(
+        'enable_dcf',
+        default_value='True',
+        description='Fuse a grayscale DCF for a stable, low-jitter bounding-box center.'
     )
-    
-    declare_pytracking_param_arg = DeclareLaunchArgument(
-        'pytracking_param',
-        default_value='dimp18',
-        description='PyTracking parameter file (e.g., dimp18, prdimp18)'
+
+    declare_dcf_fixed_template_arg = DeclareLaunchArgument(
+        'dcf_fixed_template',
+        default_value='True',
+        description='DCF learns the template only at init/re-anchor (no per-frame update) for maximum center stability.'
+    )
+
+    declare_dcf_lambda_arg = DeclareLaunchArgument(
+        'dcf_lambda',
+        default_value='0.0001',
+        description='DCF filter regularization lambda (prevents noise overfitting, stabilizes the peak).'
     )
 
     # --- 定义要启动的节点 ---
@@ -97,8 +103,9 @@ def generate_launch_description():
             'tracker_type': LaunchConfiguration('tracker_type'),
             'nanotrack_backbone': LaunchConfiguration('nanotrack_backbone'),
             'nanotrack_head': LaunchConfiguration('nanotrack_head'),
-            'pytracking_name': LaunchConfiguration('pytracking_name'),
-            'pytracking_param': LaunchConfiguration('pytracking_param'),
+            'enable_dcf': LaunchConfiguration('enable_dcf'),
+            'dcf_fixed_template': LaunchConfiguration('dcf_fixed_template'),
+            'dcf_lambda': LaunchConfiguration('dcf_lambda'),
             'yolo_nms_threshold': 0.4,
             'yolo_interval': 2,
             'iou_reset_threshold': 0.4,
@@ -117,8 +124,8 @@ def generate_launch_description():
         declare_show_video_arg,
         declare_gimbal_arg,
         declare_tracker_type_arg,
-        declare_pytracking_name_arg,
-        declare_pytracking_param_arg,
+        declare_enable_dcf_arg,
+        declare_dcf_fixed_template_arg,
+        declare_dcf_lambda_arg,
         tracker_node
     ])
-
