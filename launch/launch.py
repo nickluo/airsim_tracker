@@ -58,8 +58,8 @@ def generate_launch_description():
 
     declare_gimbal_arg = DeclareLaunchArgument(
         'enable_gimbal',
-        default_value='False',
-        description='Set to "True" to use gimbal, "False" to use strapdown mode.'
+        default_value='True',
+        description='Set to "True" to use gimbal, "False" to use pure strapdown mode.'
     )
 
     # --- 追踪器相关参数 ---

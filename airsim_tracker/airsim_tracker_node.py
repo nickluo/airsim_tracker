@@ -726,6 +726,59 @@ class AirSimTrackerNode(Node):
                 self.cuda_ctx.pop()
                 print("CUDA context cleaned up for process thread")
 
+    def _level_pitch_orientation(self, q):
+        """Camera orientation (NED/FRD, world frame) equal to `q` (cosysairsim Quaternionr)
+        with elevation (pitch) leveled to 0, while preserving heading (yaw) and bank (roll).
+
+        Correct replacement for ``euler_to_quaternion(roll, 0, yaw)``. AirSim's Euler angles use
+        intrinsic ZYX (RPY) order, so the roll/yaw returned by ``quaternion_to_euler_angles`` are
+        contaminated by pitch; feeding them back with the middle term zeroed over-applies the bank
+        once pitch is non-trivial. We avoid the decomposition and read heading + bank straight from
+        the body forward/right vectors (which are independent of the pitch rotation), then rebuild
+        ``q_z(heading) * q_x(bank)``.
+        """
+        w, x, y, z = q.w_val, q.x_val, q.y_val, q.z_val
+        # Body +X (forward) and +Y (right) in world frame (R columns, scalar-first quaternion)
+        fx = 1.0 - 2.0 * (y * y + z * z)
+        fy = 2.0 * (x * y + w * z)
+        fz = 2.0 * (x * z - w * y)
+        rx = 2.0 * (x * y - w * z)
+        ry = 1.0 - 2.0 * (x * x + z * z)
+        rz = 2.0 * (y * z + w * x)
+
+        # Heading from the horizontal forward; leveling = dropping the NED-Z (vertical) component.
+        horiz = math.sqrt(fx * fx + fy * fy)
+        if horiz < 1e-6:
+            # Vehicle pointing straight up/down: heading is undefined from the forward vector.
+            # Keep the last good orientation, or fall back to the (also singular) euler path.
+            prev = getattr(self, "_gimbal_level_prev", None)
+            if prev is not None:
+                return prev
+            r, _, yaw = airsim.quaternion_to_euler_angles(q)
+            out = airsim.euler_to_quaternion(r, 0.0, yaw)
+            self._gimbal_level_prev = out
+            return out
+
+        heading = math.atan2(fy, fx)
+        F = (fx / horiz, fy / horiz, 0.0)            # leveled forward (unit, horizontal)
+
+        # Bank = signed angle about F from the level-right reference to the vehicle's right vector
+        # projected onto the plane perpendicular to F. Level right in NED (right-handed) = F x up,
+        # up_world = (0, 0, -1), so F x up = (-Fy, Fx, 0).
+        d = rx * F[0] + ry * F[1] + rz * F[2]
+        rvn = math.sqrt((rx - d * F[0]) ** 2 + (ry - d * F[1]) ** 2 + (rz - d * F[2]) ** 2) or 1.0
+        rvp = ((rx - d * F[0]) / rvn, (ry - d * F[1]) / rvn, (rz - d * F[2]) / rvn)
+        rr = (-F[1], F[0], 0.0)
+        cross = (rr[1] * rvp[2] - rr[2] * rvp[1],
+                 rr[2] * rvp[0] - rr[0] * rvp[2],
+                 rr[0] * rvp[1] - rr[1] * rvp[0])
+        bank = math.atan2(cross[0] * F[0] + cross[1] * F[1] + cross[2] * F[2],
+                          rr[0] * rvp[0] + rr[1] * rvp[1] + rr[2] * rvp[2])
+
+        out = airsim.euler_to_quaternion(bank, 0.0, heading)
+        self._gimbal_level_prev = out
+        return out
+
     def gimbal_control_loop(self):
         """Gimbal control thread to decouple camera pose updates from image processing"""
         gimbal_client = airsim.MultirotorClient()
@@ -743,11 +796,15 @@ class AirSimTrackerNode(Node):
                     # Camera pose is RELATIVE to the vehicle body
                     # To keep camera level, compensate for vehicle roll and pitch
                     vehicle_pose = gimbal_client.simGetVehiclePose(interceptor_name)
-                    vehicle_roll, vehicle_pitch, vehicle_yaw = airsim.quaternion_to_euler_angles(vehicle_pose.orientation)
-                    # Stabilization = 0
-                    # camera_orientation = airsim.euler_to_quaternion(-vehicle_roll, -vehicle_pitch, 0)
-                    # Stabilization > 0 
-                    camera_orientation = airsim.euler_to_quaternion(0, 0, vehicle_yaw)
+                    # Single-axis pitch gimbal: hold camera elevation (pitch) level while the
+                    # camera follows vehicle heading (yaw) and bank (roll).
+                    # NOTE: cannot just do euler_to_quaternion(roll, 0, yaw). AirSim Euler angles
+                    # use intrinsic ZYX (RPY) order, so the roll/yaw from quaternion_to_euler_angles
+                    # are coupled to pitch; re-applying them with pitch=0 over-banks the camera at
+                    # high pitch (e.g. true bank 8 deg can come out as 25 deg). Instead read
+                    # heading and bank straight from the forward/right vectors (pitch-independent)
+                    # and rebuild q_z(heading) * q_x(bank) with zero pitch.
+                    camera_orientation = self._level_pitch_orientation(vehicle_pose.orientation)
                     # delta is relative offset in vehicle body frame (NED: X=forward, Y=right, Z=down)
                     delta = airsim.Vector3r(0.3, 0.0, -0.2)  # forward 0.3m, up 0.2m
                     gimbal_client.simSetCameraPose("0", airsim.Pose(delta, camera_orientation), interceptor_name)
