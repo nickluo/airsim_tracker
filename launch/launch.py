@@ -111,6 +111,10 @@ def generate_launch_description():
             'iou_reset_threshold': 0.4,
             'iou_calibrate_threshold': 0.8,
             'lost_max_count': 5,
+            # Camera intrinsics — single source of truth, sync with IMM-UKF yaml + AirSim settings.json
+            'camera.fov_deg': 72.0,
+            'camera.width_px': 1920,
+            'camera.height_px': 1200,
         }]
     )
 

@@ -103,28 +103,47 @@ def iou(boxA, boxB):
     return interArea / denominator if denominator != 0 else 0.0
 
 def create_overlapping_tiles(img, overlap_ratio=0.2):
-    """将图像切分成4个有重叠的区域
+    """将图像自适应切分成有重叠的区域。短边固定 2 份，长边自适应最少份数(>=2)使每块尽量正方形。
+
+    算法:
+      base_tile = min(h, w) / 2
+      n_short = 2, n_long = max(2, round(max(h, w) / base_tile))
+      tile_size = L / (n - (n-1) * overlap_ratio)   # 保证 n 块恰好覆盖长度 L 且相邻重叠 = overlap_ratio
+      step = tile_size * (1 - overlap_ratio)
+
+    示例: 1920x1200 -> 2x3=6 块(~667x738); 960x960 -> 2x2=4 块(~533x533, 同旧行为)
+
     Args:
         img: 输入图像
-        overlap_ratio: 重叠比例 (默认0.2即20%)
+        overlap_ratio: 相邻 tile 的重叠比例 (默认 0.2)
     Returns:
         tiles: [(tile_img, x_offset, y_offset), ...]
     """
     h, w = img.shape[:2]
-    tile_h, tile_w = h // 2, w // 2
-    overlap_h = int(tile_h * overlap_ratio)
-    overlap_w = int(tile_w * overlap_ratio)
-    
+    base_tile = min(h, w) / 2.0
+    n_long = max(2, round(max(h, w) / base_tile))
+    if h <= w:
+        n_h, n_w = 2, n_long
+    else:
+        n_h, n_w = n_long, 2
+
+    def _axis_params(length, n):
+        tile_size = length / (n - (n - 1) * overlap_ratio)
+        step = tile_size * (1 - overlap_ratio)
+        starts = [int(round(i * step)) for i in range(n)]
+        sizes = []
+        for i in range(n):
+            s = starts[i]
+            e = starts[i + 1] + int(round(tile_size - step)) if i + 1 < n else length
+            sizes.append((s, min(e, length)))
+        return sizes
+
+    rows = _axis_params(h, n_h)
+    cols = _axis_params(w, n_w)
     tiles = []
-    # 左上
-    tiles.append((img[0:tile_h+overlap_h, 0:tile_w+overlap_w], 0, 0))
-    # 右上
-    tiles.append((img[0:tile_h+overlap_h, tile_w-overlap_w:w], tile_w-overlap_w, 0))
-    # 左下
-    tiles.append((img[tile_h-overlap_h:h, 0:tile_w+overlap_w], 0, tile_h-overlap_h))
-    # 右下
-    tiles.append((img[tile_h-overlap_h:h, tile_w-overlap_w:w], tile_w-overlap_w, tile_h-overlap_h))
-    
+    for (y0, y1) in rows:
+        for (x0, x1) in cols:
+            tiles.append((img[y0:y1, x0:x1], x0, y0))
     return tiles
 
 def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_area_ratio=0.8):
@@ -414,11 +433,13 @@ class AirSimTrackerNode(Node):
         self.odom_history = deque(maxlen=100)
         self.odom_lock = threading.Lock()
 
-        # 添加相机参数用于卡尔曼滤波器
-        self.declare_parameter('camera.fov_deg', 60.0)
-        self.declare_parameter('camera.width_px', 960)
+        # 添加相机参数用于卡尔曼滤波器 (defaults match IMM-UKF yaml + AirSim settings.json)
+        self.declare_parameter('camera.fov_deg', 72.0)
+        self.declare_parameter('camera.width_px', 1920)
+        self.declare_parameter('camera.height_px', 1200)
         self.fov = self.get_parameter("camera.fov_deg").get_parameter_value().double_value * np.pi / 180.0
         self.cam_width_px = self.get_parameter("camera.width_px").get_parameter_value().integer_value
+        self.cam_height_px = self.get_parameter("camera.height_px").get_parameter_value().integer_value
         self.cam_focal_length = self.cam_width_px * 0.5 / np.tan(self.fov * 0.5)
 
         self.bridge = CvBridge()
@@ -472,7 +493,7 @@ class AirSimTrackerNode(Node):
             self.tracker = None
             self.kf = KalmanFilter(
                 focal_length=self.cam_focal_length,
-                img_center=(self.cam_width_px / 2, self.cam_width_px / 2)
+                img_center=(self.cam_width_px / 2, self.cam_height_px / 2)
             )
             self.tracker_initialized = False
             self.display_box = None

@@ -155,11 +155,13 @@ class AirSimEmuTrackerNode(Node):
         # self.declare_parameter('target.pos', [0.0, 8.0, 41.75])
         # self.declare_parameter('target.vel', [0.0, 0.0, 0.0])
         self.declare_parameter('intercept_distance', 1.0)
-        self.declare_parameter('camera.fov_deg', 60.0)
-        self.declare_parameter('camera.width_px', 960)
+        self.declare_parameter('camera.fov_deg', 72.0)
+        self.declare_parameter('camera.width_px', 1920)
+        self.declare_parameter('camera.height_px', 1200)
 
         self.fov = self.get_parameter("camera.fov_deg").get_parameter_value().double_value * np.pi / 180.0
         self.cam_width_px = self.get_parameter("camera.width_px").get_parameter_value().integer_value
+        self.cam_height_px = self.get_parameter("camera.height_px").get_parameter_value().integer_value
 
         self.cam_focal_length = self.cam_width_px * 0.5 / np.tan(self.fov * 0.5)
 
@@ -192,7 +194,7 @@ class AirSimEmuTrackerNode(Node):
         )
         self.filter = KalmanFilter(
             focal_length=self.cam_focal_length,
-            img_center=(self.cam_width_px / 2, self.cam_width_px / 2),
+            img_center=(self.cam_width_px / 2, self.cam_height_px / 2),
             r_pos=1.0, r_size=1.0, q_a=10.0, q_size=1e-2
         )
 
