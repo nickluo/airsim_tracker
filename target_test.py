@@ -14,7 +14,7 @@ interceptor_name = "Copter"
 vehicle_name = "TargetDrone"
 
 movement_test = True  # 是否进行运动测试
-movement_radius = 30.0  # 圆周半径（米）
+movement_radius = 40.0  # 圆周半径（米）
 movement_speed = 10.0  # 目标无人机的移动速度（米/秒）
 
 print(f"控制无人机: {vehicle_name}")
@@ -28,6 +28,9 @@ client.armDisarm(True, vehicle_name)
 takeoff_state = client.getMultirotorState(vehicle_name=vehicle_name)
 takeoff_position = takeoff_state.kinematics_estimated.position
 print(f"起飞点位置: ({takeoff_position.x_val}, {takeoff_position.y_val}, {takeoff_position.z_val})")
+
+new_scale = airsim.Vector3r(1.5, 1.5, 1.5)
+client.simSetObjectScale(vehicle_name, new_scale)
 
 client.takeoffAsync(vehicle_name=vehicle_name).join()
 

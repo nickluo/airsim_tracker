@@ -46,7 +46,7 @@ def generate_launch_description():
 
     declare_yolo_conf_threshold_arg = DeclareLaunchArgument(
         'yolo_conf_threshold',
-        default_value='0.3',
+        default_value='0.4',
         description='Confidence threshold for YOLO detection.'
     )
 
