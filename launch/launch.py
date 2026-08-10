@@ -113,8 +113,8 @@ def generate_launch_description():
             'lost_max_count': 5,
             # Camera intrinsics — single source of truth, sync with IMM-UKF yaml + AirSim settings.json
             'camera.fov_deg': 72.0,
-            'camera.width_px': 1920,
-            'camera.height_px': 1200,
+            'camera.width_px': 1536,
+            'camera.height_px': 960,
         }]
     )
 

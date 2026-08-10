@@ -156,8 +156,8 @@ class AirSimEmuTrackerNode(Node):
         # self.declare_parameter('target.vel', [0.0, 0.0, 0.0])
         self.declare_parameter('intercept_distance', 1.0)
         self.declare_parameter('camera.fov_deg', 72.0)
-        self.declare_parameter('camera.width_px', 1920)
-        self.declare_parameter('camera.height_px', 1200)
+        self.declare_parameter('camera.width_px', 1536)
+        self.declare_parameter('camera.height_px', 960)
 
         self.fov = self.get_parameter("camera.fov_deg").get_parameter_value().double_value * np.pi / 180.0
         self.cam_width_px = self.get_parameter("camera.width_px").get_parameter_value().integer_value

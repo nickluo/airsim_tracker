@@ -184,20 +184,27 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
             h, w, _ = img.shape
             _, _, input_h, input_w = input_shape
             scale = min(input_h / h, input_w / w)
-            new_h, new_w = int(h * scale), int(w * scale)
+            # round() not int(): float truncation made 1536*0.33333 -> 639 (not 640),
+            # leaving the content ~1px under-sized and the padding asymmetric vs the
+            # float dw/dh used in postprocess -> boxes shifted a few px on non-square inputs.
+            new_h, new_w = int(round(h * scale)), int(round(w * scale))
             if (new_h == h) and (new_w == w):
                 rgb_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                dw, dh = 0, 0
+                scale_x, scale_y, left, top = 1.0, 1.0, 0, 0
             else:
                 resized_img = cv2.resize(img, (new_w, new_h))
-                dw, dh = (input_w - new_w) / 2, (input_h - new_h) / 2
-                top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
-                left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+                # Return the ACTUAL integer padding applied (not a float half-padding) so
+                # the inverse map in postprocess is exact at any resolution/aspect.
+                pad_w = input_w - new_w
+                pad_h = input_h - new_h
+                left, right = pad_w // 2, pad_w - pad_w // 2
+                top, bottom = pad_h // 2, pad_h - pad_h // 2
                 padded_img = cv2.copyMakeBorder(resized_img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
                 rgb_img = cv2.cvtColor(padded_img, cv2.COLOR_BGR2RGB)
+                scale_x, scale_y = new_w / w, new_h / h
             chw_img = np.transpose(rgb_img, (2, 0, 1))
             normalized_img = chw_img.astype(np.float32) / 255.0
-            return np.expand_dims(normalized_img, axis=0), (scale, (dw, dh))
+            return np.expand_dims(normalized_img, axis=0), (scale_x, scale_y, left, top)
 
         def postprocess_output(output, scale_info, img_area=None, offset=(0, 0)):
             """后处理输出，返回框、类别ID和置信度
@@ -205,7 +212,7 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                 img_area: 推理图像面积，用于过滤过大的框
                 offset: 图像偏移量(x, y)，用于切分图像的坐标映射
             """
-            scale, (dw, dh) = scale_info
+            scale_x, scale_y, left, top = scale_info
             output = output.transpose(0, 2, 1)[0]
             scores = np.max(output[:, 4:], axis=1)
             mask = scores >= conf_thresh
@@ -213,10 +220,11 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
             filtered_scores = scores[mask]
             class_ids = np.argmax(filtered_output[:, 4:], axis=1)
             cx, cy, w, h = filtered_output[:, :4].T
-            x1 = ((cx - dw - w / 2) / scale).astype(int) + offset[0]
-            y1 = ((cy - dh - h / 2) / scale).astype(int) + offset[1]
-            x2 = ((cx - dw + w / 2) / scale).astype(int) + offset[0]
-            y2 = ((cy - dh + h / 2) / scale).astype(int) + offset[1]
+            # Inverse letterbox: subtract ACTUAL left/top pad, divide by per-axis content scale.
+            x1 = ((cx - left - w / 2) / scale_x).astype(int) + offset[0]
+            y1 = ((cy - top - h / 2) / scale_y).astype(int) + offset[1]
+            x2 = ((cx - left + w / 2) / scale_x).astype(int) + offset[0]
+            y2 = ((cy - top + h / 2) / scale_y).astype(int) + offset[1]
             boxes = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
             
             # 过滤掉过大的框（如果提供了img_area）
@@ -239,6 +247,9 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                     final_scores.append(float(filtered_scores[i]))
             return final_boxes, final_class_ids, final_scores
         
+        # Debug counters for the letterbox/detection logging below.
+        _dbg = {'count': 0, 'transform_logged': False}
+
         def detect_on_image(img, offset=(0, 0)):
             """在图像上执行检测（前处理->推理->后处理）
             Args:
@@ -249,8 +260,15 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
             """
             img_h, img_w = img.shape[:2]
             img_area = (img_w, img_h)
-            
+
             input_tensor, scale_info = preprocess_image(img, input_shape)
+            # One-time log of the full-frame letterbox transform (skip small ROI/tile crops).
+            if not _dbg['transform_logged'] and img_w >= 1000:
+                _dbg['transform_logged'] = True
+                _sx, _sy, _lp, _tp = scale_info
+                print(f"[yolo-debug] letterbox: img={img_w}x{img_h} -> "
+                      f"{int(round(img_w * _sx))}x{int(round(img_h * _sy))} "
+                      f"scale=({_sx:.5f},{_sy:.5f}) pad(left={_lp},top={_tp})")
             np.copyto(h_input, input_tensor.ravel())
             cuda.memcpy_htod_async(d_input, h_input, stream)
             context.set_tensor_address(input_name, int(d_input))
@@ -323,7 +341,9 @@ def trt_worker(engine_path, conf_thresh, nms_thresh, target_class_id, max_box_ar
                     best_idx = np.argmax(all_target_scores)
                     best_box = all_target_boxes[best_idx]
                     best_score = all_target_scores[best_idx]
-                    # print(f"Best detection: {best_box} with score {best_score:.3f}")
+                    _dbg['count'] += 1
+                    if _dbg['count'] % 30 == 0:
+                        print(f"[yolo-debug] det#{_dbg['count']} box(x,y,w,h)={best_box} score={best_score:.3f}")
                 
                 # t1 = time.perf_counter()
                 # print(f"YOLO processed in {(t1 - t0)*1000:.2f} ms")
@@ -435,8 +455,8 @@ class AirSimTrackerNode(Node):
 
         # 添加相机参数用于卡尔曼滤波器 (defaults match IMM-UKF yaml + AirSim settings.json)
         self.declare_parameter('camera.fov_deg', 72.0)
-        self.declare_parameter('camera.width_px', 1920)
-        self.declare_parameter('camera.height_px', 1200)
+        self.declare_parameter('camera.width_px', 1536)
+        self.declare_parameter('camera.height_px', 960)
         self.fov = self.get_parameter("camera.fov_deg").get_parameter_value().double_value * np.pi / 180.0
         self.cam_width_px = self.get_parameter("camera.width_px").get_parameter_value().integer_value
         self.cam_height_px = self.get_parameter("camera.height_px").get_parameter_value().integer_value
@@ -534,6 +554,11 @@ class AirSimTrackerNode(Node):
         response = responses[0]
         if response.image_data_uint8 and len(response.image_data_uint8) > 0:
             ts = response.time_stamp * 1e-9 - 0.05  # 转换为秒
+            if not getattr(self, '_logged_airres', False):
+                self._logged_airres = True
+                self.get_logger().info(
+                    f"AirSim frame resolution: {response.width}x{response.height} "
+                    f"(camera.height_px={self.cam_height_px})")
             img1d = np.frombuffer(response.image_data_uint8, dtype=np.uint8)
             img_bgr = img1d.reshape(response.height, response.width, 3)
             img_mono = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)

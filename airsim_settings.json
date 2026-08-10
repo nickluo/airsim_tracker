@@ -38,8 +38,8 @@
           "CaptureSettings": [
       	    {
               "ImageType": 0,
-              "Width": 1920,
-              "Height": 1200,
+              "Width": 1536,
+              "Height": 960,
               "FOV_Degrees": 72,
               "ProjectionMode": ""
             }
