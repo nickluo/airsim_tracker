@@ -123,7 +123,7 @@ class RadarRelayNode(Node):
 
         self.sample_timer = self.create_timer(1.0 / max(self.rate, 0.1), self.sample_callback)
         # Dispatch faster than the sample rate so the released latency is quantized finely.
-        self.dispatch_timer = self.create_timer(0.005, self.dispatch_callback)
+        self.dispatch_timer = self.create_timer(0.05, self.dispatch_callback)
         self.state_timer = self.create_timer(0.2, self.publish_state)
 
         self.get_logger().info(
