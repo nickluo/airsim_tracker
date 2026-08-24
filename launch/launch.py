@@ -53,7 +53,13 @@ def generate_launch_description():
     declare_show_video_arg = DeclareLaunchArgument(
         'show_video',
         default_value='True',
-        description='Set to "False" to disable the OpenCV display window.'
+        description='Set to "False" to disable publishing the debug /airsim/image_raw topic.'
+    )
+
+    declare_profile_arg = DeclareLaunchArgument(
+        'profile',
+        default_value='True',
+        description='Per-stage timing harness: prints a one-line mean/p95/max summary every 60 frames.'
     )
 
     declare_gimbal_arg = DeclareLaunchArgument(
@@ -87,6 +93,12 @@ def generate_launch_description():
         description='DCF filter regularization lambda (prevents noise overfitting, stabilizes the peak).'
     )
 
+    declare_capture_rate_arg = DeclareLaunchArgument(
+        'capture_rate',
+        default_value='30.0',
+        description='Image request pacing in Hz (engine produces on demand; keep in sync with AirSim settings CaptureFrameRate). <=0 disables.'
+    )
+
     # --- 定义要启动的节点 ---
     tracker_node = Node(
         package='airsim_tracker',
@@ -99,6 +111,7 @@ def generate_launch_description():
             'target_class_id': LaunchConfiguration('target_class_id'),
             'yolo_conf_threshold': LaunchConfiguration('yolo_conf_threshold'),
             'show_video': LaunchConfiguration('show_video'),
+            'profile': LaunchConfiguration('profile'),
             'enable_gimbal': LaunchConfiguration('enable_gimbal'),
             'tracker_type': LaunchConfiguration('tracker_type'),
             'nanotrack_backbone': LaunchConfiguration('nanotrack_backbone'),
@@ -106,8 +119,9 @@ def generate_launch_description():
             'enable_dcf': LaunchConfiguration('enable_dcf'),
             'dcf_fixed_template': LaunchConfiguration('dcf_fixed_template'),
             'dcf_lambda': LaunchConfiguration('dcf_lambda'),
+            'capture_rate': LaunchConfiguration('capture_rate'),
             'yolo_nms_threshold': 0.4,
-            'yolo_interval': 2,
+            'yolo_interval': 4,  # YOLO 与 UE 渲染同 GPU: 2 时的级联突发(ROI→全图→4切块)会造成 editor 帧率凹陷
             'iou_reset_threshold': 0.4,
             'iou_calibrate_threshold': 0.8,
             'lost_max_count': 5,
@@ -126,10 +140,12 @@ def generate_launch_description():
         declare_target_class_id_arg,
         declare_yolo_conf_threshold_arg,
         declare_show_video_arg,
+        declare_profile_arg,
         declare_gimbal_arg,
         declare_tracker_type_arg,
         declare_enable_dcf_arg,
         declare_dcf_fixed_template_arg,
         declare_dcf_lambda_arg,
+        declare_capture_rate_arg,
         tracker_node
     ])

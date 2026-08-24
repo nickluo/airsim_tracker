@@ -3,11 +3,7 @@
   "SettingsVersion": 2.0,
   "SimMode": "Multirotor",
   "PawnPaths": {
-    "M300": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn.BP_FlyingPawn_C'"},
     "M4T": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_M4T.BP_FlyingPawn_M4T_C'"},
-    "PHANTOM3": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_P3.BP_FlyingPawn_P3_C'"},
-    "LX7": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_LX7.BP_FlyingPawn_LX7_C'"},
-    "Balloon": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_Balloon.BP_FlyingPawn_Balloon_C'"},
     "Balloon1": {"PawnBP": "Class'/Game/Blueprints/BP_FlyingPawn_Balloon1.BP_FlyingPawn_Balloon1_C'"}
   },
   "ClockType": "ScalableClock",
@@ -71,6 +67,8 @@
     }
   },
   "SubWindows": [
-    {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": true}
-  ]
+    {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": false}
+  ],
+  "CaptureFrameRate": 30.0,
+  "CaptureGrayscale": true
 }

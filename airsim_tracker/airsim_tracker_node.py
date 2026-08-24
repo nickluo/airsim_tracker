@@ -9,6 +9,7 @@ import numpy as np
 import cosysairsim as airsim
 import os
 import sys
+import gc
 from collections import deque
 from scipy.spatial.transform import Rotation as R
 from .kalman_filter import KalmanFilter
@@ -394,7 +395,9 @@ class AirSimTrackerNode(Node):
         self.declare_parameter('iou_calibrate_threshold', 0.6)
         self.declare_parameter('lost_max_count', 100)
         self.declare_parameter('show_video', True)
+        self.declare_parameter('profile', True)  # 分阶段计时（每N帧一条摘要，替代逐帧 delta time 打印）
         self.declare_parameter('enable_gimbal', True)
+        self.declare_parameter('capture_rate', 30.0)  # 图像请求正向限速(Hz); <=0 不限. 与 AirSim settings 的 CaptureFrameRate 对齐
         
         # --- 新增追踪器相关参数 ---
         self.declare_parameter('tracker_type', 'nanotrack')  # 运行时追踪器：NanoTrack（+ 可选灰度 DCF 融合）
@@ -423,7 +426,9 @@ class AirSimTrackerNode(Node):
         self.IOU_CALIBRATE_THRESHOLD = self.get_parameter('iou_calibrate_threshold').get_parameter_value().double_value
         self.LOST_MAX_COUNT = self.get_parameter('lost_max_count').get_parameter_value().integer_value
         self.SHOW_VIDEO = self.get_parameter('show_video').get_parameter_value().bool_value
+        self.PROFILE = self.get_parameter('profile').get_parameter_value().bool_value
         self.ENABLE_GIMBAL = self.get_parameter('enable_gimbal').get_parameter_value().bool_value
+        self.CAPTURE_RATE = float(self.get_parameter('capture_rate').get_parameter_value().double_value)
 
         # --- 获取追踪器参数 ---
         self.TRACKER_TYPE = self.get_parameter('tracker_type').get_parameter_value().string_value
@@ -473,6 +478,21 @@ class AirSimTrackerNode(Node):
         # --- 云台历史姿态用于计算角速度 ---
         self.gimbal_prev_orientation = None  # (roll, pitch, yaw)
         self.gimbal_prev_time = None
+
+        # --- 分阶段计时（替代逐帧 'delta time' 打印）---
+        # rpc=simGetImages+decode, body=跟踪/检测主体, pub=图像序列化发布,
+        # dt=真实帧间wall间隔, delta=legacy wall-simclock延迟（含 -0.05s 偏置）
+        self._prof = {
+            'rpc':   deque(maxlen=60),
+            'body':  deque(maxlen=60),
+            'pub':   deque(maxlen=60),
+            'dt':    deque(maxlen=60),
+            'delta': deque(maxlen=60),
+        }
+        self._prof_n = 0
+        self._prof_prev_wall = None
+        self._last_rpc_seconds = None
+        self._gc_collect_frame = None  # 非 None 时启用确定性 GC（Part 3，按诊断结果启用）
 
         # --- 日志追踪器信息 ---
         self.get_logger().info(f"Using tracker type: {self.TRACKER_TYPE}")
@@ -550,6 +570,7 @@ class AirSimTrackerNode(Node):
 
     def read_image_from_airsim(self, airsim_client, image_request):
         """从AirSim读取一帧图像"""
+        _t_rpc0 = time.perf_counter() if self.PROFILE else None
         responses = airsim_client.simGetImages([image_request])
         response = responses[0]
         if response.image_data_uint8 and len(response.image_data_uint8) > 0:
@@ -560,10 +581,18 @@ class AirSimTrackerNode(Node):
                     f"AirSim frame resolution: {response.width}x{response.height} "
                     f"(camera.height_px={self.cam_height_px})")
             img1d = np.frombuffer(response.image_data_uint8, dtype=np.uint8)
-            img_bgr = img1d.reshape(response.height, response.width, 3)
-            img_mono = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-            img_bgr = cv2.cvtColor(img_mono, cv2.COLOR_GRAY2BGR)
+            if img1d.size == response.height * response.width:
+                # 灰度单通道传输 (settings.json CaptureGrayscale): UE 侧已做 BT.601 luma,
+                # 与原 BGR→GRAY→BGR 等价(复制灰度), 但 RPC 载荷省 2/3
+                img_bgr = cv2.cvtColor(img1d.reshape(response.height, response.width), cv2.COLOR_GRAY2BGR)
+            else:
+                img_bgr = img1d.reshape(response.height, response.width, 3)
+                img_bgr = cv2.cvtColor(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+            if _t_rpc0 is not None:
+                self._last_rpc_seconds = time.perf_counter() - _t_rpc0  # RPC + decode + cvtColor
             return img_bgr, ts
+        if _t_rpc0 is not None:
+            self._last_rpc_seconds = time.perf_counter() - _t_rpc0
         return None, 0.0
     
     def calculate_roi(self, box, img_shape, scale_factor=2.0, min_size=None):
@@ -763,9 +792,21 @@ class AirSimTrackerNode(Node):
             airsim_client.confirmConnection()
             self.get_logger().info("Successfully connected to AirSim.")
             image_request = airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)
+            # 正向限速: 拿到真帧后按 capture_rate 的周期对齐 deadline 再发下一次请求.
+            # 引擎侧已按需生产(无需求不渲染), 此处节奏即实际采集/场景渲染节奏;
+            # deadline 锚定真帧到达, 无漂移. <=0 表示不限速(退回旧行为).
+            period = 1.0 / self.CAPTURE_RATE if self.CAPTURE_RATE > 0 else 0.0
+            next_due = time.perf_counter()
             while not shared_data["exit_event"].is_set():
-                self.process_frame_callback(airsim_client, image_request)
-                time.sleep(0.001) # Removed sleep to maximize frame rate, simGetImages is blocking anyway
+                got_frame = self.process_frame_callback(airsim_client, image_request)
+                if got_frame and period > 0.0:
+                    next_due = max(next_due + period, time.perf_counter())
+                    delay = next_due - time.perf_counter()
+                    if delay > 0:
+                        time.sleep(delay)
+                elif not got_frame:
+                    time.sleep(0.005)  # 自适应让步: 仅空轮询后睡(节流空转RPC);
+                                       # 拿到真帧立即进入 deadline 节奏, 避免高帧率突发期漏帧
         finally:
             # Clean up CUDA context
             if self.TRACKER_TYPE == 'nanotrack' and hasattr(self, 'cuda_ctx'):
@@ -951,7 +992,7 @@ class AirSimTrackerNode(Node):
                     self.get_logger().error(f"Error in gimbal control loop: {e}")
                     time.sleep(1)
                 
-                time.sleep(0.0025) # 400Hz update rate
+                time.sleep(0.01) # ~100Hz 更新率（发布仍按姿态变化触发；原 400Hz/0.0025 过密，与 simGetImages 争抢 AirSim 游戏线程）
         except Exception as e:
             self.get_logger().error(f"Gimbal thread crashed: {e}")
         finally:
@@ -963,21 +1004,35 @@ class AirSimTrackerNode(Node):
 
     def process_frame_callback(self, airsim_client, image_request):
         """主回调函数，处理每一帧"""
+        _now = time.perf_counter()
+        if self.PROFILE and self._prof_prev_wall is not None:
+            self._prof['dt'].append((_now - self._prof_prev_wall) * 1000.0)  # 真实帧间wall间隔(ms)
+        self._prof_prev_wall = _now
+        # 可选：确定性 GC（仅 _gc_collect_frame 非 None 时启用；每 300 帧收集，避免非确定性 gen-2 停顿）
+        if self._gc_collect_frame is not None:
+            self._gc_collect_frame += 1
+            if self._gc_collect_frame % 300 == 0:
+                gc.collect()
+
         frame, frame_ts = self.read_image_from_airsim(airsim_client, image_request)
         if frame is None:
-            return
-            
+            return False
+
         # 防止重复帧或时间倒退导致卡尔曼滤波协方差坍缩
         if hasattr(self, 'last_frame_ts') and frame_ts <= self.last_frame_ts:
-            return
+            return False
         self.last_frame_ts = frame_ts
-        
+
         # Gimbal control moved to separate thread (gimbal_control_loop)
-        
+
+        _t_body0 = time.perf_counter() if self.PROFILE else None
         t0 = time.perf_counter()
         status_text_index = -1 # Unknown
         self.frame_count += 1
-        processed_frame = frame.copy()
+        # frame 已是 read_image_from_airsim 返回的全新分配（cvtColor 输出）；本帧之后 frame
+        # 仅用于 .shape，绘制目标为 processed_frame，tracker 读取不改写，trt 交接独立 copy。
+        # 故这里的 frame.copy() 纯属浪费 ~4.4MB/帧，去掉。
+        processed_frame = frame
         
         self.frame_id_counter += 1
         current_frame_id = self.frame_id_counter
@@ -1036,21 +1091,24 @@ class AirSimTrackerNode(Node):
         if not self.tracker_initialized:
             display_info, color = "Detecting...", (255, 255, 0)
             status_text_index = 0 # Detecting
+            # 双重检查：把 ~4.4MB 的 processed_frame.copy() 移到锁外，缩短临界区
+            # （trt_worker 在同一把锁上自旋 :351-356）。ROI 计算不依赖共享状态，一并外提。
             with shared_data["lock"]:
-                if not shared_data["process_new_frame"]:
-                    shared_data["frame_to_process"] = processed_frame.copy()
-                    shared_data["frame_id"] = current_frame_id
-                    
-                    # 即使追踪器未初始化，如果有KF预测，也可以用作ROI！
-                    if kf_pred_box_c is not None:
-                        min_size = (self.input_shape[3] // 2, self.input_shape[2] // 2)
-                        roi = self.calculate_roi(kf_pred_box_c, frame.shape, 
-                                                self.ROI_SCALE_FACTOR * 1.5, min_size)
-                        shared_data["roi_info"] = roi
-                    else:
-                        shared_data["roi_info"] = None  # 不使用ROI
-                        
-                    shared_data["process_new_frame"] = True
+                _trt_busy = shared_data["process_new_frame"]
+            if not _trt_busy:
+                _frame_for_trt = processed_frame.copy()
+                _roi = None
+                # 即使追踪器未初始化，如果有KF预测，也可以用作ROI！
+                if kf_pred_box_c is not None:
+                    min_size = (self.input_shape[3] // 2, self.input_shape[2] // 2)
+                    _roi = self.calculate_roi(kf_pred_box_c, frame.shape,
+                                              self.ROI_SCALE_FACTOR * 1.5, min_size)
+                with shared_data["lock"]:
+                    if not shared_data["process_new_frame"]:  # 锁内再确认（trt 可能刚变忙）
+                        shared_data["frame_to_process"] = _frame_for_trt
+                        shared_data["frame_id"] = current_frame_id
+                        shared_data["roi_info"] = _roi
+                        shared_data["process_new_frame"] = True
 
             yolo_frame_id = None
             with shared_data["lock"]:
@@ -1117,7 +1175,7 @@ class AirSimTrackerNode(Node):
                             self.display_box = None
                             self.previous_box = None
                             self.jump_counter = 0
-                            return
+                            return True  # 消费了真帧(用于判定跳变), 立即继续拉下一帧
                         else:
                             # 跳变抑制：不喂给KF，不更新display_box
                             self.get_logger().info(f"Using KF prediction instead of jumped bbox (counter={self.jump_counter})")
@@ -1140,21 +1198,25 @@ class AirSimTrackerNode(Node):
 
             # 定期运行YOLO进行校准或重置（ROI优先）
             if self.frame_count % self.YOLO_INTERVAL == 0:
+                # 双重检查：copy + ROI 移到锁外，缩短临界区（trt_worker 自旋同一把锁）
                 with shared_data["lock"]:
-                    if not shared_data["process_new_frame"]:
-                        # 计算ROI区域
-                        min_size = (self.input_shape[3] // 2, self.input_shape[2] // 2)  # 最小为模型输入的一半
-                        roi_base_box = kf_pred_box_c if kf_pred_box_c is not None else self.display_box
-                        if roi_base_box is not None:
-                            roi = self.calculate_roi(roi_base_box, frame.shape, 
-                                                    self.ROI_SCALE_FACTOR, min_size)
-                        else:
-                            roi = None
-                        
-                        shared_data["frame_to_process"] = processed_frame.copy()
-                        shared_data["frame_id"] = current_frame_id
-                        shared_data["roi_info"] = roi
-                        shared_data["process_new_frame"] = True
+                    _trt_busy = shared_data["process_new_frame"]
+                if not _trt_busy:
+                    _frame_for_trt = processed_frame.copy()
+                    # 计算ROI区域
+                    min_size = (self.input_shape[3] // 2, self.input_shape[2] // 2)  # 最小为模型输入的一半
+                    roi_base_box = kf_pred_box_c if kf_pred_box_c is not None else self.display_box
+                    if roi_base_box is not None:
+                        _roi = self.calculate_roi(roi_base_box, frame.shape,
+                                                  self.ROI_SCALE_FACTOR, min_size)
+                    else:
+                        _roi = None
+                    with shared_data["lock"]:
+                        if not shared_data["process_new_frame"]:  # 锁内再确认
+                            shared_data["frame_to_process"] = _frame_for_trt
+                            shared_data["frame_id"] = current_frame_id
+                            shared_data["roi_info"] = _roi
+                            shared_data["process_new_frame"] = True
             
             # 检查YOLO检测结果
             yolo_detections = None
@@ -1318,13 +1380,59 @@ class AirSimTrackerNode(Node):
             self.last_status_text_index = status_text_index
 
         cv2.putText(processed_frame, display_info, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
-        
-        # 发布图像消息，确保时间戳一致
-        # print('Publishing image frame...')
-        img_msg = self.bridge.cv2_to_imgmsg(processed_frame, "bgr8")
-        img_msg.header.stamp = current_stamp
-        img_msg.header.frame_id = "camera_frame"
-        self.image_publisher.publish(img_msg)   
+
+        # --- 关闭 body 计时窗，记录 body/rpc/delta（仅 profile） ---
+        if self.PROFILE:
+            if _t_body0 is not None:
+                self._prof['body'].append((time.perf_counter() - _t_body0) * 1000.0)
+            if self._last_rpc_seconds is not None:
+                self._prof['rpc'].append(self._last_rpc_seconds * 1000.0)
+            self._prof['delta'].append((time.time() - frame_ts) * 1000.0)  # legacy wall-simclock
+
+        # 发布图像消息，确保时间戳一致（受 show_video 控制；默认开，无下游订阅者）
+        # 订阅者门控: 无人观看时跳过 4.4MB cv2_to_imgmsg + DDS 编组(~5-15ms/帧)。
+        # 注: `ros2 topic hz` 本身就是订阅者, 测量时会自动恢复发布(即所见即观看成本)。
+        if self.SHOW_VIDEO and self.image_publisher.get_subscription_count() > 0:
+            _t_pub0 = time.perf_counter() if self.PROFILE else None
+            img_msg = self.bridge.cv2_to_imgmsg(processed_frame, "bgr8")
+            img_msg.header.stamp = current_stamp
+            img_msg.header.frame_id = "camera_frame"
+            self.image_publisher.publish(img_msg)
+            if self.PROFILE and _t_pub0 is not None:
+                self._prof['pub'].append((time.perf_counter() - _t_pub0) * 1000.0)
+
+        # --- 每 60 帧打印一次分阶段统计（替代逐帧 delta time 打印） ---
+        if self.PROFILE:
+            self._prof_n += 1
+            if self._prof_n % 60 == 0:
+                self._emit_prof()
+
+        return True
+
+    def _emit_prof(self):
+        """每 60 帧打印一次分阶段计时统计（mean/p95/max，毫秒），用于定位周期性卡顿来源。
+        读取指引：dt=帧间间隔；rpc/body/pub=帧内各阶段；delta=legacy wall-simclock（含 -0.05s 偏置）。
+        worst 按 max 归因；gc=(gen0,gen1,gen2)，gen2 周期性冲高后回落即 GC 停顿信号。"""
+        def _stat(d):
+            if not d:
+                return (0.0, 0.0, 0.0)
+            s = sorted(d)
+            mean = sum(s) / len(s)
+            p95 = s[min(len(s) - 1, int(0.95 * len(s)))]
+            return (mean, p95, s[-1])  # max = 排序后最后一个
+
+        def _fmt(m):
+            return f"{m[0]:5.1f}/{m[1]:5.1f}/{m[2]:6.1f}"
+
+        stages = {k: _stat(v) for k, v in self._prof.items() if k != 'delta'}
+        worst = max(stages, key=lambda k: stages[k][2])  # 按 max 归因
+        d = _stat(self._prof['delta'])
+        print(
+            f"[prof {self._prof_n}f] "
+            f"dt {_fmt(stages['dt'])} | rpc {_fmt(stages['rpc'])} | "
+            f"body {_fmt(stages['body'])} | pub {_fmt(stages['pub'])} | "
+            f"delta {_fmt(d)} | worst={worst} | gc={gc.get_count()}"
+        )
 
     def publish_detections(self, box, timestamp=None):
         """发布检测到的边界框"""
@@ -1334,8 +1442,6 @@ class AirSimTrackerNode(Node):
 
         detection = Detection2D()
         detection.header.stamp = timestamp if timestamp else self.get_clock().now().to_msg()
-        # print(f'timestamp: {detection.header.stamp}, now: {time.time()}')
-        print(f'delta time = {time.time() - (detection.header.stamp.sec + detection.header.stamp.nanosec * 1e-9)}')
         if (box is None):
             detection.header.frame_id = ""
         else:

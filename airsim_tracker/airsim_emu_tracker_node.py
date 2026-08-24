@@ -339,7 +339,11 @@ class AirSimEmuTrackerNode(Node):
         if response.image_data_uint8 and len(response.image_data_uint8) > 0: # type: ignore
             ts = response.time_stamp * 1e-9 - 0.05  # 转换为秒
             img1d = np.frombuffer(response.image_data_uint8, dtype=np.uint8)
-            img_bgr = img1d.reshape(response.height, response.width, 3)
+            if img1d.size == response.height * response.width:
+                # 灰度单通道传输 (settings.json CaptureGrayscale), 复制回 3 通道
+                img_bgr = cv2.cvtColor(img1d.reshape(response.height, response.width), cv2.COLOR_GRAY2BGR)
+            else:
+                img_bgr = img1d.reshape(response.height, response.width, 3)
             
             # Extract synchronized camera pose at capture time
             # cam_pos = np.array([response.camera_position.y_val, response.camera_position.x_val, -response.camera_position.z_val]) # NED to ENU
