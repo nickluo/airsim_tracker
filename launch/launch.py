@@ -58,14 +58,14 @@ def generate_launch_description():
 
     declare_profile_arg = DeclareLaunchArgument(
         'profile',
-        default_value='True',
+        default_value='False',
         description='Per-stage timing harness: prints a one-line mean/p95/max summary every 60 frames.'
     )
 
     declare_gimbal_arg = DeclareLaunchArgument(
         'enable_gimbal',
         default_value='True',
-        description='Set to "True" to use gimbal, "False" to use pure strapdown mode.'
+        description='Deprecated compatibility argument; configure the gimbal in apm_bridge.'
     )
 
     # --- 追踪器相关参数 ---

@@ -20,9 +20,11 @@ from std_msgs.msg import String, Bool
 from sensor_msgs.msg import Image
 from nav_msgs.msg import Odometry
 from vision_msgs.msg import Detection2D
+from geometry_msgs.msg import TwistStamped
 from cv_bridge import CvBridge
 
 from .kalman_filter import KalmanFilter
+from .target_los import TargetLosEstimator
 
 class CameraModel:
     """模拟相机,根据3D位置生成2D检测框信息,并检查FOV"""
@@ -164,6 +166,8 @@ class AirSimEmuTrackerNode(Node):
         self.cam_height_px = self.get_parameter("camera.height_px").get_parameter_value().integer_value
 
         self.cam_focal_length = self.cam_width_px * 0.5 / np.tan(self.fov * 0.5)
+        self.los_estimator = TargetLosEstimator(
+            self.cam_focal_length, (self.cam_width_px / 2, self.cam_height_px / 2))
 
         self.target_pos = np.array([0.0, 0.0, 0.0])
         # self.target_pos = np.array(self.get_parameter('target.pos').get_parameter_value().double_array_value)
@@ -173,6 +177,7 @@ class AirSimEmuTrackerNode(Node):
         self.create_subscription(Odometry, '/fpv/odom', self.odometry_callback, rclpy.qos.QoSProfile(depth=1, reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT))
         # self.mission_complete_pub = self.create_publisher(Bool, '/fpv/mission_complete', rclpy.qos.qos_profile_system_default)
         self.detection_pub = self.create_publisher(Detection2D, '/fpv/target_bbox', rclpy.qos.QoSProfile(depth=10, reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT))
+        self.los_pub = self.create_publisher(TwistStamped, '/fpv/target_los', 10)
         self.bridge = CvBridge()
 
         self.filter_lock = threading.Lock()
@@ -246,6 +251,8 @@ class AirSimEmuTrackerNode(Node):
             self.get_logger().info("Target lost!")
             detection_msg.header.frame_id = ""
             self.detection_pub.publish(detection_msg)
+            self.los_estimator.reset()
+            self.los_pub.publish(TwistStamped(header=detection_msg.header))
         elif box is not None:
             cx, cy, w, h = box
             detection_msg.header.stamp = self.get_clock().now().to_msg()
@@ -256,6 +263,19 @@ class AirSimEmuTrackerNode(Node):
             detection_msg.bbox.size_x = float(w)
             detection_msg.bbox.size_y = float(h)
             self.detection_pub.publish(detection_msg)
+            los = TwistStamped()
+            los.header.stamp = detection_msg.header.stamp
+            ts = los.header.stamp.sec + los.header.stamp.nanosec * 1e-9
+            try:
+                angles, rates = self.los_estimator.update((cx, cy), ts, current_R)
+            except ValueError as error:
+                self.get_logger().warning(f'Invalid target LOS: {error}', throttle_duration_sec=2.0)
+                self.los_estimator.reset()
+            else:
+                los.header.frame_id = 'camera_flu'
+                los.twist.linear.y, los.twist.linear.z = map(float, angles)
+                los.twist.angular.y, los.twist.angular.z = map(float, rates)
+            self.los_pub.publish(los)
     
     def quat2rot_from_ned2enu(self, q_ned):
         """

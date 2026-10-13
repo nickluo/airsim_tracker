@@ -41,7 +41,7 @@
             }
           ],
 	  "Gimbal": {
-            "Stabilization": 0.5,
+            "Stabilization": 0.0,
             "Pitch": 0.0
           },
           "X": 0.3, "Y": 0, "Z": -0.2,

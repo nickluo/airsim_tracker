@@ -26,7 +26,7 @@ setup(
     maintainer_email='user@todo.todo',
     description='A ROS2 package to track objects in AirSim using YOLOv8 detection with CSRT or PyTracking algorithms and Kalman filtering.',
     license='Apache-2.0',
-    # tests_require=['pytest'],
+    tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'airsim_emu_tracker_node = airsim_tracker.airsim_emu_tracker_node:main',
