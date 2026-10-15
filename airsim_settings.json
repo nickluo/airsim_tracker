@@ -10,37 +10,38 @@
   "ClockSpeed": 1,
   "Vehicles": {
     "Copter": {
-      "VehicleType": "ArduCopter",
-      "UseSerial": false,
-      "LocalHostIp": "127.0.0.1",
-      "UdpIp": "127.0.0.1",
-      "UdpPort": 9003,
-      "ControlPort": 9002,
-      "AutoCreate": true,
+      "VehicleType": "BetaFlight",
       "PawnPath": "M4T",
-      "X": 0, "Y": 0, "Z": -0.1,
+      "UseSerial": false,
+      "UdpIp": "127.0.0.1",
+      "TcpPort": 5764,
+      "RC": {
+        "RemoteControlID": -1,
+        "AllowAPIWhenDisconnected": true
+      },
       "Sensors": {
-        "Imu": {
-          "SensorType": 2,
-          "Enabled": true
-        },
-        "Gps": {
-          "SensorType": 3,
-          "Enabled": true
-        }  
+        "imu": { "SensorType": 2, "Enabled": true },
+        "gps": { "SensorType": 3, "Enabled": true },
+        "barometer": { "SensorType": 1, "Enabled": true },
+        "launcher_range_center": {"SensorType": 5, "Enabled": true, "X": 0.6, "Y": 0, "Z": -0.2, "Pitch": 80, "MinDistance": 0.1, "MaxDistance": 100, "NoiseSigma": 0},
+        "launcher_range_left": {"SensorType": 5, "Enabled": true, "X": 0.6, "Y": -1, "Z": -0.2, "Pitch": 80, "MinDistance": 0.1, "MaxDistance": 100, "NoiseSigma": 0},
+        "launcher_range_right": {"SensorType": 5, "Enabled": true, "X": 0.6, "Y": 1, "Z": -0.2, "Pitch": 80, "MinDistance": 0.1, "MaxDistance": 100, "NoiseSigma": 0}
       },
       "Cameras": {
         "0": {
           "CaptureSettings": [
-      	    {
+            {
               "ImageType": 0,
               "Width": 1536,
               "Height": 960,
               "FOV_Degrees": 72,
               "ProjectionMode": ""
+            },
+            {
+              "ImageType": 1, "Width": 256, "Height": 144, "FOV_Degrees": 72
             }
           ],
-	  "Gimbal": {
+          "Gimbal": {
             "Stabilization": 0.0,
             "Pitch": 0.0
           },
@@ -56,18 +57,26 @@
               }
             ]
           }
+        },
+        "LauncherOverview": {
+          "External": true, "ExternalLocal": true,
+          "X": 0, "Y": 0, "Z": 0, "Pitch": 10, "Roll": 0, "Yaw": 0,
+          "CaptureSettings": [
+            {"ImageType": 0, "Width": 1280, "Height": 720, "FOV_Degrees": 90}
+          ]
         }
       }
     },
     "TargetDrone": {
       "VehicleType": "SimpleFlight",
       "DefaultVehicleState": "Disarmed",
-      "X": 8, "Y": 0, "Z": -0.1,
+      "X": 8, "Y": 0, "Z": -1.5,
       "PawnPath": "Balloon1"
     }
   },
   "SubWindows": [
-    {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": false}
+    {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": false},
+    {"WindowID": 1, "CameraName": "LauncherOverview", "ImageType": 0, "VehicleName": "Copter", "Visible": true}
   ],
   "CaptureFrameRate": 30.0,
   "CaptureGrayscale": true

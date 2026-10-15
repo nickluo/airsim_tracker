@@ -98,6 +98,11 @@ def generate_launch_description():
         default_value='30.0',
         description='Image request pacing in Hz (engine produces on demand; keep in sync with AirSim settings CaptureFrameRate). <=0 disables.'
     )
+    declare_publish_prediction_arg = DeclareLaunchArgument(
+        'publish_prediction',
+        default_value='False',
+        description='Extrapolate bbox/LOS to the newest gimbal pose; False publishes at image capture time.'
+    )
 
     # --- 定义要启动的节点 ---
     tracker_node = Node(
@@ -120,6 +125,7 @@ def generate_launch_description():
             'dcf_fixed_template': LaunchConfiguration('dcf_fixed_template'),
             'dcf_lambda': LaunchConfiguration('dcf_lambda'),
             'capture_rate': LaunchConfiguration('capture_rate'),
+            'publish_prediction': LaunchConfiguration('publish_prediction'),
             'yolo_nms_threshold': 0.4,
             'yolo_interval': 4,  # YOLO 与 UE 渲染同 GPU: 2 时的级联突发(ROI→全图→4切块)会造成 editor 帧率凹陷
             'iou_reset_threshold': 0.4,
@@ -147,5 +153,6 @@ def generate_launch_description():
         declare_dcf_fixed_template_arg,
         declare_dcf_lambda_arg,
         declare_capture_rate_arg,
+        declare_publish_prediction_arg,
         tracker_node
     ])

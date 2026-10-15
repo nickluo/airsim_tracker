@@ -402,6 +402,7 @@ class AirSimTrackerNode(Node):
         self.declare_parameter('airsim.camera_name', '0')
         self.declare_parameter('los.rate_filter_tau', 0.12)
         self.declare_parameter('capture_rate', 30.0)  # 图像请求正向限速(Hz); <=0 不限. 与 AirSim settings 的 CaptureFrameRate 对齐
+        self.declare_parameter('publish_prediction', False)
         
         # --- 新增追踪器相关参数 ---
         self.declare_parameter('tracker_type', 'nanotrack')  # 运行时追踪器：NanoTrack（+ 可选灰度 DCF 融合）
@@ -431,6 +432,7 @@ class AirSimTrackerNode(Node):
         self.LOST_MAX_COUNT = self.get_parameter('lost_max_count').get_parameter_value().integer_value
         self.SHOW_VIDEO = self.get_parameter('show_video').get_parameter_value().bool_value
         self.PROFILE = self.get_parameter('profile').get_parameter_value().bool_value
+        self.PUBLISH_PREDICTION = self.get_parameter('publish_prediction').get_parameter_value().bool_value
         self.airsim_host = self.get_parameter('airsim.host').get_parameter_value().string_value
         self.airsim_port = self.get_parameter('airsim.port').get_parameter_value().integer_value
         self.vehicle_name = self.get_parameter('airsim.vehicle_name').get_parameter_value().string_value
@@ -483,6 +485,7 @@ class AirSimTrackerNode(Node):
         self.los_estimator = TargetLosEstimator(
             self.cam_focal_length, (self.cam_width_px / 2, self.cam_height_px / 2),
             rate_tau=self.get_parameter('los.rate_filter_tau').get_parameter_value().double_value)
+        self.last_detection_stamp_ns = 0
 
         self.bridge = CvBridge()
         self.input_shape = (1, 3, 640, 640)  # 默认YOLO输入尺寸，需根据实际模型调整
@@ -555,6 +558,7 @@ class AirSimTrackerNode(Node):
             self.frame_buffer = []  # 历史帧缓存
             self.frame_id_counter = 0
             self.los_estimator.reset()
+            self.last_detection_stamp_ns = 0
             if hasattr(self, 'last_frame_ts'):
                 del self.last_frame_ts
 
@@ -1155,15 +1159,7 @@ class AirSimTrackerNode(Node):
                 self.kf.update((cx, cy, rw, rh), frame_ts, R_cam_at_frame)
             
             # 用 predict_only 查询实时位置（不修改滤波器状态和历史）
-            now = self.get_clock().now().nanoseconds / 1e9
-            with self.camera_lock:
-                if (self.camera_history and frame_ts <= self.camera_history[-1][0] <= now and
-                        now - self.camera_history[-1][0] <= 0.3):
-                    prediction_time, current_R_cam = self.camera_history[-1]
-                else:
-                    self.get_logger().warning(
-                        'No newer fresh /fpv/gimbal pose; publishing capture-time bbox/LOS.',
-                        throttle_duration_sec=2.0)
+            prediction_time, current_R_cam = self.prediction_reference(frame_ts, R_cam_at_frame)
             realtime_box_c = self.kf.predict_only(prediction_time, current_R_cam)
             
             # 在图像上画出实时预测框（红色）
@@ -1245,6 +1241,19 @@ class AirSimTrackerNode(Node):
             f"delta {_fmt(d)} | worst={worst} | gc={gc.get_count()}"
         )
 
+    def prediction_reference(self, frame_time, frame_rotation):
+        if not self.PUBLISH_PREDICTION:
+            return frame_time, frame_rotation
+        now = self.get_clock().now().nanoseconds / 1e9
+        with self.camera_lock:
+            if (self.camera_history and frame_time <= self.camera_history[-1][0] <= now
+                    and now - self.camera_history[-1][0] <= .3):
+                return self.camera_history[-1]
+        self.get_logger().warning(
+            'No newer fresh /fpv/gimbal pose; publishing capture-time bbox/LOS.',
+            throttle_duration_sec=2.0)
+        return frame_time, frame_rotation
+
     def publish_detections(self, box, timestamp=None, camera_rotation=None):
         """发布检测到的边界框"""
         # detection_array = Detection2DArray()
@@ -1253,6 +1262,12 @@ class AirSimTrackerNode(Node):
 
         detection = Detection2D()
         detection.header.stamp = timestamp if timestamp else self.get_clock().now().to_msg()
+        stamp_ns = detection.header.stamp.sec * 1_000_000_000 + detection.header.stamp.nanosec
+        if stamp_ns <= self.last_detection_stamp_ns:
+            self.get_logger().debug('Skipping repeated/out-of-order camera prediction',
+                                    throttle_duration_sec=2.0)
+            return
+        self.last_detection_stamp_ns = stamp_ns
         if (box is None):
             detection.header.frame_id = ""
         else:

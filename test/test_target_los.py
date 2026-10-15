@@ -133,6 +133,7 @@ def test_paired_ros_messages_without_loading_gpu_pipeline():
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
     boxes, lines = [], []
     node = SimpleNamespace(
+        last_detection_stamp_ns=0,
         detection_publisher=SimpleNamespace(publish=boxes.append),
         los_publisher=SimpleNamespace(publish=lines.append),
         los_estimator=TargetLosEstimator(600.0, (768, 480)),
