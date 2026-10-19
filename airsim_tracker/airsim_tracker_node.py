@@ -495,6 +495,66 @@ class AirSimTrackerNode(Node):
             'Gimbal control and /fpv/gimbal publication are owned by apm_bridge; '
             'tracker enable_gimbal is retained only for launch compatibility.')
 
+        # --- 启动即预览：不依赖 tracker_trigger，未跟踪期间持续发布原始图像 ---
+        self.start_preview()
+
+    def start_preview(self):
+        """（重新）启动预览线程；检测跟踪 ON 时由 tracker_trigger_callback 停止。"""
+        self.preview_stop = threading.Event()
+        self.preview_thread = threading.Thread(target=self.preview_loop, daemon=True)
+        self.preview_thread.start()
+
+    def preview_loop(self):
+        """节点启动即接收 AirSim 图像并发布 /airsim/image_raw。
+
+        独立预览流（与跟踪共用 capture_rate）：不需要任何触发——飞手从节点
+        启动起就能看到相机画面。检测跟踪 ON 后本线程被停止（图像发布完全
+        交给主循环的带标注帧，避免同一话题双发布交叠），OFF 停止后重启。
+        无人订阅时跳过编码与发布（4.4MB/帧）。取图走独立解码路径：不调用
+        read_image_from_airsim，避免与跟踪线程竞写 frame_camera_rotation/
+        _last_rpc_seconds 等共享属性。daemon 线程随进程退出兜底。
+        """
+        interval = 1.0 / self.CAPTURE_RATE if self.CAPTURE_RATE > 0 else 0.0
+        client = None
+        # 与主循环一致: 原始帧（False, False）。compress=True 返回 PNG 载荷,
+        # reshape 到 w*h(,3) 会每帧失败。
+        request = airsim.ImageRequest(self.camera_name, airsim.ImageType.Scene, False, False)
+        next_t = time.perf_counter()
+        while not self.preview_stop.is_set() and rclpy.ok():
+            try:
+                if self.running or self.image_publisher.get_subscription_count() == 0:
+                    time.sleep(0.2)  # 主循环在发布 / 无人观看
+                    next_t = time.perf_counter()
+                    continue
+                if client is None:
+                    client = airsim.MultirotorClient(ip=self.airsim_host, port=self.airsim_port)
+                    client.confirmConnection()
+                response = client.simGetImages([request], vehicle_name=self.vehicle_name)[0]
+                data = response.image_data_uint8
+                if data and len(data) > 0 and response.width > 0 and response.height > 0:
+                    img1d = np.frombuffer(data, dtype=np.uint8)
+                    if img1d.size == response.height * response.width:
+                        frame = cv2.cvtColor(img1d.reshape(response.height, response.width),
+                                             cv2.COLOR_GRAY2BGR)
+                    else:
+                        frame = img1d.reshape(response.height, response.width, 3)
+                    img_msg = self.bridge.cv2_to_imgmsg(frame, "bgr8")
+                    img_msg.header.stamp = self.get_clock().now().to_msg()
+                    img_msg.header.frame_id = "camera_frame"
+                    self.image_publisher.publish(img_msg)
+            except Exception as exc:  # noqa: BLE001 - AirSim 尚未就绪/断连: 退避重试
+                self.get_logger().warn(f'preview stream: {exc}', throttle_duration_sec=5.0)
+                client = None
+                time.sleep(1.0)
+                next_t = time.perf_counter()
+                continue
+            next_t += interval
+            delay = next_t - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_t = time.perf_counter()
+
         # --- 分阶段计时（替代逐帧 'delta time' 打印）---
         # rpc=simGetImages+decode, body=跟踪/检测主体, pub=图像序列化发布,
         # dt=真实帧间wall间隔, delta=legacy wall-simclock延迟（含 -0.05s 偏置）
@@ -518,17 +578,23 @@ class AirSimTrackerNode(Node):
         """接收追踪器触发信号的回调函数"""
         if msg.frame_id == "OFF" and self.running:
             shared_data["exit_event"].set()
-            self.work_thread.join()        
+            self.work_thread.join()
             self.trt_thread.join()
             self.publish_detections(None)
             shared_data["exit_event"].clear()
             self.running = False
+            # 跟踪停止：恢复启动即预览流（主循环不再发布图像）
+            self.start_preview()
             self.status_text_publisher.publish(StatusText(
                 severity=StatusText.WARNING,
                 text="Tracker Stopped."
             ))
             return
         if msg.frame_id == "ON" and not self.running:
+            # 检测跟踪启动：停止预览线程，图像发布完全交给主循环（避免双发布交叠）
+            self.preview_stop.set()
+            self.preview_thread.join(timeout=1.0)
+
             # 确保 exit_event 在启动新线程前已清除
             shared_data["exit_event"].clear()
             
