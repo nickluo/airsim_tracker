@@ -1228,7 +1228,7 @@ class AirSimTrackerNode(Node):
                 cx = rx + rw / 2.0
                 cy = ry + rh / 2.0
                 self.kf.initialize((cx, cy, rw, rh), frame_ts, R_cam_at_frame)
-                self.los_estimator.reset()
+                # LOS 角速度在发布时清零并给框打标记 (publish_detections(..., reanchored=True))
                 self.get_logger().info("Kalman Filter re-initialized due to tracker catchup.")
             # 否则，仅在本帧产生了有效新测量时，才用 update 校正滤波器
             elif measurement_updated:
@@ -1256,7 +1256,7 @@ class AirSimTrackerNode(Node):
                 cv2.putText(processed_frame, "Real-Time Pred", (x1, max(20, y1-10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
         
         prediction_stamp = Time(seconds=prediction_time).to_msg()
-        self.publish_detections(realtime_box, prediction_stamp, current_R_cam)
+        self.publish_detections(realtime_box, prediction_stamp, current_R_cam, reanchored=kf_needs_reset)
 
         if self.last_status_text_index != status_text_index and status_text_index >= 0:
             status_msg = StatusText()
@@ -1334,7 +1334,7 @@ class AirSimTrackerNode(Node):
             throttle_duration_sec=2.0)
         return frame_time, frame_rotation
 
-    def publish_detections(self, box, timestamp=None, camera_rotation=None):
+    def publish_detections(self, box, timestamp=None, camera_rotation=None, reanchored=False):
         """发布检测到的边界框"""
         # detection_array = Detection2DArray()
         # detection_array.header.stamp = timestamp if timestamp else self.get_clock().now().to_msg()
@@ -1348,10 +1348,17 @@ class AirSimTrackerNode(Node):
                                     throttle_duration_sec=2.0)
             return
         self.last_detection_stamp_ns = stamp_ns
+        if reanchored:
+            # 刚被 YOLO 拉回 (重锚定): 框的跳变不是目标运动 —— 自己的 LOS 角速度从零开始, 并给框
+            # 打标记, 让 apm_bridge (它从这个框自己推云台的目标视线, 2026-11-30 起不再订阅
+            # /fpv/target_los) 也从零开始。真机 drone_tracker 的 target_observation.h 同样标记。
+            self.los_estimator.reset()
         if (box is None):
             detection.header.frame_id = ""
         else:
             detection.header.frame_id = "camera_frame"  # 或者其他合适的frame id
+            if reanchored:
+                detection.id = 'reanchored'
             x, y, w, h = box
             
             # 填充 BoundingBox2D

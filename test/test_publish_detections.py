@@ -52,8 +52,8 @@ class Tracker:
         self.los_estimator = TargetLosEstimator(600.0, (768, 480))
         self.errors = []
 
-    def publish_detections(self, box, timestamp=None, camera_rotation=None):
-        self._publish(self, box, timestamp, camera_rotation)
+    def publish_detections(self, box, timestamp=None, camera_rotation=None, reanchored=False):
+        self._publish(self, box, timestamp, camera_rotation, reanchored)
 
     def get_logger(self):
         return SimpleNamespace(debug=lambda *args, **kwargs: None,
@@ -95,3 +95,24 @@ def test_no_line_of_sight_without_a_camera_rotation():
     assert all(los.header.frame_id == "" for los in tracker.los_publisher.messages)
     assert tracker.errors and "camera rotation" in tracker.errors[0]
     assert tracker.los_estimator.previous is None
+
+
+def test_a_reanchored_box_is_marked_and_restarts_the_rate():
+    # The tracker re-anchors its box on its detector (YOLO pull-back): the box jump is not target
+    # motion. The node restarts its own LOS rate for that box, and marks it so that apm_bridge -
+    # which derives the gimbal's target LOS from the box itself (it no longer subscribes to
+    # /fpv/target_los) - restarts its rate filter too.
+    tracker = Tracker()
+    tracker.publish_detections((10.0, 20.0, 30.0, 40.0), stamp(100), ROTATION)            # centre (25, 40)
+    tracker.publish_detections((30.0, 20.0, 30.0, 40.0), stamp(100, 33000000), ROTATION)  # moving right
+    moving = tracker.los_publisher.messages[-1]
+    assert moving.header.frame_id == "camera_flu" and moving.twist.angular.z != 0.0
+    assert tracker.detection_publisher.messages[-1].id == ""
+    tracker.publish_detections((90.0, 60.0, 30.0, 40.0), stamp(100, 66000000), ROTATION, reanchored=True)
+    assert tracker.detection_publisher.messages[-1].id == "reanchored"
+    restarted = tracker.los_publisher.messages[-1]
+    assert restarted.header.frame_id == "camera_flu"
+    assert restarted.twist.angular.y == restarted.twist.angular.z == 0.0
+    tracker.publish_detections((92.0, 60.0, 30.0, 40.0), stamp(100, 99000000), ROTATION)
+    assert tracker.detection_publisher.messages[-1].id == ""
+    assert tracker.los_publisher.messages[-1].twist.angular.z != 0.0     # the rate is being estimated again
