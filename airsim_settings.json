@@ -43,7 +43,8 @@
           ],
           "Gimbal": {
             "Stabilization": 0.0,
-            "Pitch": 0.0
+            "Pitch": 0.0,
+            "ServoTimeConstant": 0.02
           },
           "X": 0.3, "Y": 0, "Z": -0.2,
           "Pitch": 0, "Roll": 0, "Yaw": 0,
@@ -75,8 +76,7 @@
     }
   },
   "SubWindows": [
-    {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": false},
-    {"WindowID": 1, "CameraName": "LauncherOverview", "ImageType": 0, "VehicleName": "Copter", "Visible": true}
+    {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": false}
   ],
   "CaptureFrameRate": 30.0,
   "CaptureGrayscale": true
