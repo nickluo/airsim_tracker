@@ -420,6 +420,9 @@ class AirSimTrackerNode(Node):
         self.declare_parameter('max_box_area_ratio', 0.8)  # 最大检测框面积比例
         self.declare_parameter('max_position_jump', 150.0)  # 最大位置跳变（像素）
         self.declare_parameter('max_size_jump_ratio', 2.0)  # 最大尺寸跳变比例
+        # 位置跳变阈值随目标尺寸抬升：中心跳变小于 该比例 × 目标框长边 时不判为位置跳变
+        # （近距离目标占画面几百像素，中心游走远小于其自身尺寸，并不是跳到别的物体上）
+        self.declare_parameter('position_jump_size_ratio', 1.0)
 
         # --- 获取参数 ---
         self.TRT_ENGINE_PATH = self.get_parameter('trt_engine_path').get_parameter_value().string_value
@@ -456,7 +459,8 @@ class AirSimTrackerNode(Node):
         self.MAX_BOX_AREA_RATIO = self.get_parameter('max_box_area_ratio').get_parameter_value().double_value
         self.MAX_POSITION_JUMP = self.get_parameter('max_position_jump').get_parameter_value().double_value
         self.MAX_SIZE_JUMP_RATIO = self.get_parameter('max_size_jump_ratio').get_parameter_value().double_value
-        
+        self.POSITION_JUMP_SIZE_RATIO = self.get_parameter('position_jump_size_ratio').get_parameter_value().double_value
+
         # --- ROS2 发布者和工具 ---
         self.tracker_trigger_sub = self.create_subscription(Header, '/fpv/tracker_trigger', self.tracker_trigger_callback, 10)
         # 4.4MB/帧 @30Hz 的调试图像: RELIABLE + depth 10 会让 DDS 为一个纯可视化话题做分片重传,
@@ -720,13 +724,15 @@ class AirSimTrackerNode(Node):
         
         return (roi_x, roi_y, roi_w, roi_h)
     
-    def is_box_jump(self, prev_box, curr_box, max_pos_jump, max_size_ratio):
+    def is_box_jump(self, prev_box, curr_box, max_pos_jump, max_size_ratio, size_ratio=1.0):
         """检测边界框是否发生跳变
         Args:
             prev_box: 前一帧的框 (x, y, w, h)
             curr_box: 当前帧的框 (x, y, w, h)
             max_pos_jump: 最大位置跳变（像素）
             max_size_ratio: 最大尺寸跳变比例
+            size_ratio: 位置跳变阈值相对目标尺寸的比例。中心跳变小于 size_ratio × 目标框长边
+                        时不判为位置跳变（阈值取 max(max_pos_jump, size_ratio × 长边)）
         Returns:
             True if jump detected
         """
@@ -745,8 +751,12 @@ class AirSimTrackerNode(Node):
         size_ratio_w = curr_w / prev_w if prev_w > 0 else 1.0
         size_ratio_h = curr_h / prev_h if prev_h > 0 else 1.0
         
-        # 检测跳变
-        pos_jump = distance > max_pos_jump
+        # 检测跳变。位置阈值随目标尺寸抬升：取 max(绝对像素阈值, size_ratio × 两框中较大的长边)。
+        # 近距离目标在画面里占几百像素，检测框中心天然有上百像素的游走（贴边裁剪、检测抖动），
+        # 不到目标自身尺寸，并不是跳到别的物体上。
+        longest = max(prev_w, prev_h, curr_w, curr_h)
+        pos_threshold = max(max_pos_jump, size_ratio * longest)
+        pos_jump = distance > pos_threshold
         size_jump = (size_ratio_w > max_size_ratio or size_ratio_w < 1.0/max_size_ratio or
                      size_ratio_h > max_size_ratio or size_ratio_h < 1.0/max_size_ratio)
         
@@ -1026,13 +1036,15 @@ class AirSimTrackerNode(Node):
                     
                     jump_from_kf = True
                     if kf_pred_box_c is not None:
-                        jump_from_kf = self.is_box_jump(kf_pred_box_c, tracker_box_tuple, 
-                                           self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
-                    
+                        jump_from_kf = self.is_box_jump(kf_pred_box_c, tracker_box_tuple,
+                                           self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO,
+                                           self.POSITION_JUMP_SIZE_RATIO)
+
                     jump_from_prev = True
                     if self.previous_box is not None:
-                        jump_from_prev = self.is_box_jump(self.previous_box, tracker_box_tuple, 
-                                           self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                        jump_from_prev = self.is_box_jump(self.previous_box, tracker_box_tuple,
+                                           self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO,
+                                           self.POSITION_JUMP_SIZE_RATIO)
                     
                     # 只有当跟踪框既偏离了预测位置，又偏离了上一帧位置时，才判定为跳变失效
                     if jump_from_kf and jump_from_prev:
@@ -1135,12 +1147,14 @@ class AirSimTrackerNode(Node):
                     yolo_jump_kf = True
                     if ref_box_for_jump_kf is not None:
                         yolo_jump_kf = self.is_box_jump(ref_box_for_jump_kf, tuple(best_match_box),
-                                                      self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                                                      self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO,
+                                                      self.POSITION_JUMP_SIZE_RATIO)
                                                       
                     yolo_jump_prev = True
                     if ref_box_for_jump_prev is not None:
                         yolo_jump_prev = self.is_box_jump(ref_box_for_jump_prev, tuple(best_match_box),
-                                                      self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO)
+                                                      self.MAX_POSITION_JUMP, self.MAX_SIZE_JUMP_RATIO,
+                                                      self.POSITION_JUMP_SIZE_RATIO)
                                                       
                     yolo_jump = yolo_jump_kf and yolo_jump_prev
                     
@@ -1355,6 +1369,15 @@ class AirSimTrackerNode(Node):
         # detection.results.append(hypothesis)
         
         # detection_array.detections.append(detection)
+
+        # No camera pose is published with the box, as on the real tracker: the interceptor
+        # de-rotates the box with the /fpv/gimbal stream at the box's stamp. (Until 2026-11-30
+        # /fpv/bbox_camera_pose carried the image's true capture pose here. The simulator camera
+        # drag that motivated it was fixed at the root on 2026-11-27 (gimbal plant, world
+        # orientation commands); the capture pose is a path the vehicle never takes, so it was
+        # removed - not because the two paths were shown to differ: on the collision-free pass
+        # they do not, within 0.02 m.)
+
         self.detection_publisher.publish(detection)
         los = TwistStamped()
         los.header.stamp = detection.header.stamp
