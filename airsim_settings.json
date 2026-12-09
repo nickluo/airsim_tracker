@@ -75,6 +75,24 @@
       "PawnPath": "Balloon1"
     }
   },
+  "FastPhysicsEngine": {
+    "EnableGroundLock": true,
+    "SoftTarget": {
+      "ContactMode": "Burst",
+      "Vehicle": "TargetDrone",
+      "Radius": 0.68,
+      "CentreUp": 0.2,
+      "EffectiveMass": 1.0,
+      "BurstMass": 0.2,
+      "Restitution": 0.0,
+      "ArmScale": 0.1,
+      "MaxTurnRate": 8.0,
+      "BalloonShare": 0.8,
+      "StrikerHalfX": 0.18,
+      "StrikerHalfY": 0.18,
+      "StrikerHalfZ": 0.08
+    }
+  },
   "SubWindows": [
     {"WindowID": 0, "CameraName": "0", "ImageType": 0, "VehicleName": "Copter", "Visible": false}
   ],
