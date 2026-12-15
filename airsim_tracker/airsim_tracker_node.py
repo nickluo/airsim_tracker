@@ -1351,7 +1351,7 @@ class AirSimTrackerNode(Node):
         if reanchored:
             # 刚被 YOLO 拉回 (重锚定): 框的跳变不是目标运动 —— 自己的 LOS 角速度从零开始, 并给框
             # 打标记, 让 apm_bridge (它从这个框自己推云台的目标视线, 2026-11-30 起不再订阅
-            # /fpv/target_los) 也从零开始。真机 drone_tracker 的 target_observation.h 同样标记。
+            # /fpv/target_los) 也从零开始。drone_tracker 的 target_observation.h 同样标记。
             self.los_estimator.reset()
         if (box is None):
             detection.header.frame_id = ""
