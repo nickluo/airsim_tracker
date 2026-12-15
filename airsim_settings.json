@@ -47,7 +47,7 @@
             "ServoTimeConstant": 0.02
           },
           "X": 0.3, "Y": 0, "Z": -0.2,
-          "Pitch": 0, "Roll": 0, "Yaw": 0,
+          "Pitch": 90, "Roll": 0, "Yaw": 0,
           "External": false,
           "ExternalLocal": true,
           "UnrealEngine": {

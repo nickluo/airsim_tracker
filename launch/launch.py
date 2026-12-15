@@ -131,7 +131,11 @@ def generate_launch_description():
             'iou_reset_threshold': 0.4,
             'iou_calibrate_threshold': 0.8,
             'lost_max_count': 5,
-            # Camera intrinsics — single source of truth, sync with IMM-UKF yaml + AirSim settings.json
+            # Camera intrinsics of the simulator camera the mission script launches; sync with
+            # apm_bridge/parameters/sitl_parameters.yaml as the mission writes it + AirSim
+            # settings.json (drone_interceptor's yaml and apm_bridge's custom_link_parameters.yaml
+            # carry the real camera instead). No launch argument: non-default
+            # --hfov/--img-w/--img-h of the mission leave the tracker at these values.
             'camera.fov_deg': 72.0,
             'camera.width_px': 1536,
             'camera.height_px': 960,
