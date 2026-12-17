@@ -3,4 +3,3 @@ __pycache__/
 *.pyc
 build/
 airsim_tracker/ltr/external/PreciseRoIPooling/tensorflow
-*.md
