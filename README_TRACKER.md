@@ -4,7 +4,7 @@ ROS 2 (`ament_python`, Jazzy) package that tracks one target in Cosys-AirSim for
 `drone_interceptor` stack: a TensorRT YOLO engine detects the target, NanoTrack fused
 with a grayscale DCF follows it frame to frame, and a Kalman filter smooths the box.
 This file covers the interfaces, how to run the node and its parameters as of
-2026-12-17; `CLAUDE.md` has the internals.
+2026-12-25 (replaying recordings added); `CLAUDE.md` has the internals.
 
 ## Bridge and LOS integration
 
@@ -195,35 +195,155 @@ node's. Its topics are `/fpv/radar/target`, `/fpv/radar/interceptor`
 | `/fpv/tracker_trigger` | `std_msgs/Header` | reliable, depth 10 | subscribe | `frame_id` `ON` starts detection and tracking, `OFF` stops them. |
 | `/fpv/gimbal` | `sensor_msgs/Imu` | BEST_EFFORT, depth 10 | subscribe | Camera orientation from `apm_bridge`; read only by the `publish_prediction` projection. |
 
+## Replaying a recording
+
+The same pipeline can be run on a flight that the on-board `drone_tracker` recorded:
+an MJPEG video in drone_tracker's MVVideo format (MJPEG in a `.mov` whose `artist` tag
+holds the capture time of the first frame in microseconds) and the ROS 2 bag recorded
+with it. Nothing needs the simulator; `ffmpeg` and `ffprobe` have to be on `PATH`.
+
+```bash
+ros2 launch airsim_tracker replay_launch.py video:=<recording.mov> bag:=<bag directory>
+```
+
+The replay node publishes the same `/fpv/target_bbox`, `/fpv/target_los` and
+`/fpv/tracker_state`, but it subscribes to nothing: `/fpv/tracker_trigger` published into
+its domain does nothing (the schedule is driven inside the node; stop a replay with
+Ctrl-C) and there is no preview image. With `show_video` on (the default here) the annotated
+`/airsim/image_raw` is published while frames run.
+
+- **Frames** come from the video at the pace they were captured (60 fps recordings
+  play at 60 fps). Like a camera that is polled, a frame that came and went while the
+  tracker was busy is not delivered; the count is in the trace (`skipped`), so the set of
+  frames processed is the PC's, not the on-board tracker's: compare per frame stamp.
+  `frame_stride` makes only every n-th frame due.
+- **Camera rotation** at each frame's capture time comes from the bag's `/fpv/gimbal`:
+  interpolated between neighbouring samples up to 0.2 s apart, otherwise the nearest
+  sample (`pose_pairing:=nearest` always takes the nearest sample, which is what the
+  on-board tracker does). No line of sight is published for a frame whose nearest
+  sample is more than 0.2 s away, nor without a bag.
+- **ON / OFF**: ON `lead` seconds before the first replayed frame (engines load
+  meanwhile; the bag's own ON is not used). OFF at the bag's last OFF trigger when it
+  falls inside the window or up to half a second after the last frame, else half a
+  second after the last frame.
+- **Camera**: the image size is the video's. The focal length is the one the recording's
+  `session.json` names (`camera.fx`) when that differs by more than 1 % from what
+  `camera_fov_deg` gives (default 71.51 deg, the 4 mm lens; 51.28 for 6 mm), else the
+  one from `camera_fov_deg`; `intrinsics:=fov` never consults the file. `session.json`
+  is looked up next to the video and one directory up: a video copied out of its
+  recording folder has none, and the replay then says so once and runs on
+  `camera_fov_deg` alone. A video without a usable `artist` tag needs
+  `video_start_time` (seconds).
+- **Operating point**: the values `launch.py` runs with (a unit test keeps the two
+  launch files from drifting apart); `show_video` and `profile` are both on here (`launch.py`
+  has them off). `session.json` also records how the
+  on-board tracker ran; its thresholds, interval, IoU gates, lost count, jump limits,
+  DCF switches and ROI scale are compared with the replay's and every difference is
+  warned at start, because the bag's boxes are then not a like-for-like reference. Its
+  model files (detector, NanoTrack) are only named.
+
+What a run leaves in `output_dir` (default `~/.ros/airsim_tracker_replay/<timestamp>`,
+made by the launch):
+
+- `trace.jsonl` - one JSON object per line:
+  - `header`: parameters, engine files, schedule, the bag's triggers, what the on-board
+    tracker ran with (`on_board_tracker`, `on_board_source_revision` when the bag's own
+    `session.json` names it), `session_found`, `intrinsics_source`, `pose_pairing`,
+    `stride`, `rate`;
+  - one `frame` record per processed frame: `t`, `frame` (index in the video), `state`
+    (0 detecting, 1 target found, 2 tracking, 3 lost), `tracking`, `tracker_box` and
+    `bbox` as `x, y, w, h`, `published`, `reanchored`, `pose`, `yolo_lost`,
+    `jump_counter`, `wait_ms`, `read_ms`, `proc_ms`. `published` only says that the
+    frame's message went out; a box went out when `bbox` is not null;
+  - one `yolo` record per detector job: `frame` (the frame it was given),
+    `detections`, `roi`, `latency_ms`, `served_frame` (the frame being processed when
+    the result came back), `completed` (false when the detector thread died on the job);
+  - one `summary`: `frames`, `deliverable`, `processed`, `skipped`, `undelivered`
+    (due but never delivered: OFF came first), `detector_deaths`, `yolo_jobs`,
+    `yolo_detections`, `warmup_ms`, `proc_ms`, `error`.
+- `bag/` - what the node published on `/fpv/target_bbox`, `/fpv/target_los` and
+  `/fpv/tracker_state` (`record_bag:=false` skips it; the images only with
+  `record_images:=true`). The box stamps are the frames' capture times, exact to the
+  microsecond, so they line up with the on-board bag.
+
+The run stays on its own ROS domain (`domain_id`, default 97; discovery on localhost
+only): nothing it publishes reaches a simulator or a vehicle. A terminal that should
+see its topics needs the same two settings:
+`export ROS_DOMAIN_ID=97 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`.
+
+Useful variations:
+
+| command | for |
+|---|---|
+| `frame_stride:=2` | a 60 fps recording the way a 30 fps camera would deliver it (the rate the frame-counted settings were tuned at) |
+| `rate:=0.5` | slow motion: twice the time per frame, so only a stall longer than 33 ms skips a frame |
+| `start_offset:=4.0 duration:=4.0` | one stretch of the video only (the decoder is sought to it; Motion-JPEG has only key frames, so that is exact to the frame) |
+| `lead:=0.0` | the tracker switched on when the first frame is due. The engines load while frames are already due, so the first frames are skipped (the log says how many) - a cold start neither the simulator node nor the on-board tracker makes |
+| `pose_pairing:=nearest` | the on-board tracker's way of pairing frames with `/fpv/gimbal` |
+| `yolo_conf_threshold:=0.5 yolo_nms_threshold:=0.45 enable_dcf:=False position_jump_size_ratio:=0.0` | the settings the on-board tracker of the 2026-12-23 recordings ran (all but the two 14:06 6 mm sessions, which also ran `yolo_interval:=2 iou_reset_threshold:=0.65`) |
+| `show_video:=false` | no annotated `/airsim/image_raw` (on by default; it slows the loop a little) |
+| `record_images:=true` | record the annotated image into `bag/` as well (6.9 MB a frame at 1920x1200) |
+
+An unknown launch argument or parameter name stops the run (`rat:=2.0` would
+otherwise replay at rate 1.0 without a word); so do a detector thread that keeps
+dying, a missing engine file, a tracker that does not run on the warm-up frame, and a
+video that is not MJPEG.
+
+To set the replay against what the on-board tracker published on the same frames:
+
+```bash
+tools/replay_report.py --trace <run>/trace.jsonl [--video] [--lang zh]
+```
+
+(needs `matplotlib`; `--lang zh` also Pillow and a Chinese font) writes `metrics.md`
+(which tracker has a box on which frames, first box against the MISSION trigger, centre
+distance and width ratio where both have one, steadiness, timings, one line per second),
+`metrics.json`, `timeline.png` (three panels on one time axis) and, with `--video`,
+`review.mp4`: every frame of the recording with both trackers' boxes, whole frame and
+zoom, at the recording's own pace, each box on its exact extent. Blue: the on-board
+tracker's box; thick orange: the box the replay publishes (after its Kalman filter,
+what the interceptor gets); dashed teal: the replay's tracker box before that filter.
+
+Known limits, for reading a replay against the on-board boxes: `publish_prediction`
+stays off (no live `/fpv/gimbal` stream; the pose is looked up at the capture time
+instead); MISSION / DISMISS triggers are not replayed (the tracker ignores them); the
+`[prof]` line's `delta` means nothing here; the frames are the JPEG (quality 90)
+re-decode of the luma the on-board tracker saw uncompressed, decoded after their
+capture time (about 2.4 ms of a 16.7 ms frame); the bag's `/fpv/gimbal` is rate-limited
+by the recorder (732 of 1173 samples on the 2026-12-23 recording), and the on-board
+tracker used the nearest sample where the replay interpolates; the on-board tracker
+ran a different detector (an RKNN fine-tune) and a different NanoTrack (separate
+template and search backbones), so its boxes and the replay's differ by model, not
+only by pipeline; and its `lost_max_count` is not the same quantity (the on-board C++
+also counts low-IoU re-anchors and unconfirmed jumps).
+
 ## Tests
 
 Focused tests do not load TensorRT/CUDA or require a running simulator:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-PYTHONPATH=$PWD:$PYTHONPATH python3 -m pytest -q test   # 22 tests
+PYTHONPATH=$PWD:$PYTHONPATH python3 -m pytest -q test   # 211 tests
 ```
 
 They cover the LOS estimator (`test_target_los.py`, including the box/LOS pair of
-both nodes), what `publish_detections` publishes (`test_publish_detections.py`) and
-box-jump detection (`test_box_jump.py`). End-to-end runs are manual: fly a moving
-target with `target_test.py` (repo root) and watch `/fpv/target_bbox` with
-`profile:=true`.
+both nodes), what `publish_detections` publishes (`test_publish_detections.py`),
+box-jump detection (`test_box_jump.py`) and the replay: the video reader and its
+pacing (`test_video_source.py`), pose timeline, schedule, trace and bag reading
+(`test_replay_support.py`), the replay node's own methods and the seams of
+`AirSimTrackerNode` it relies on (`test_replay_node.py` - one of these failing after a
+change to `airsim_tracker_node.py` means the replay needs the same change), the
+launch file against `launch.py` (`test_replay_launch.py`) and the report made of a
+trace (`test_replay_report.py`).
 
-## Troubleshooting
+The replay also has tests that start ROS nodes (on a private domain, localhost only)
+and run the real node end to end with stand-ins for the CUDA context, the tracker
+engines and the detector thread - no GPU, no TensorRT; they only run with the variable
+set:
 
-- **No box on `/fpv/target_bbox`**: detection only runs after a `/fpv/tracker_trigger`
-  ON. Check the node's log for the AirSim connection (`airsim.*` must match the bridge).
-- **Engine files**: three are needed (YOLO, NanoTrack backbone, NanoTrack head), installed
-  under `install/airsim_tracker/share/airsim_tracker/models/`. TensorRT engines are
-  GPU/build-specific — one built elsewhere may not load.
-- **No preview image**: it is only encoded when something subscribes; `ros2 topic hz` and
-  `rqt_image_view` both count.
-- **Frame rate lower than expected**: `capture_rate` paces the engine's on-demand
-  rendering, and YOLO shares the GPU with the UE editor (`yolo_interval`); see
-  `PERFORMANCE.md` and the `[prof Nf]` line.
-- **Box or LOS off by a constant angle**: `camera.*` must match the simulator camera
-  (`FOV_Degrees`, `Width`, `Height` in the AirSim settings).
-- **`tracker_type:=csrt` / `pytracking`, `tracker_launch.py`, `scripts/run_tracker.sh`**:
-  leftovers of the former backends; none of them exists in the runtime any more (see
-  `PYTRACKING_FIX.md` and `UPDATE_SUMMARY.md`).
+```bash
+AIRSIM_TRACKER_REPLAY_INTEGRATION=1 PYTHONPATH=$PWD:$PYTHONPATH python3 -m pytest -q test/test_replay_integration.py   # 18 tests
+```
+
+End-to-end runs in the simulator are manual: fly a moving target with
+`target_test.py` (repo root) and watch `/fpv/target_bbox` with `profile:=true`.

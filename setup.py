@@ -30,6 +30,7 @@ setup(
     entry_points={
         'console_scripts': [
             'airsim_emu_tracker_node = airsim_tracker.airsim_emu_tracker_node:main',
+            'airsim_replay_tracker_node = airsim_tracker.replay_tracker_node:main',
             'airsim_tracker_node = airsim_tracker.airsim_tracker_node:main',
             'radar_relay_node = airsim_tracker.radar_relay_node:main',
         ],

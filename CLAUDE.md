@@ -25,6 +25,17 @@ ros2 run airsim_tracker airsim_tracker_node --ros-args \
     -p nanotrack_head:=<ws>/install/airsim_tracker/share/airsim_tracker/models/nanotrack_head_fp16.engine   # node directly
 ```
 
+To run the same pipeline on a flight recorded by the on-board `drone_tracker` (MJPEG video in
+its MVVideo format + the ROS 2 bag recorded with it), with no simulator:
+`ros2 launch airsim_tracker replay_launch.py video:=<recording.mov> bag:=<bag directory>` —
+`launch/replay_launch.py` starts `airsim_replay_tracker_node` (`airsim_tracker/replay_tracker_node.py`,
+a subclass of `AirSimTrackerNode` that replaces the image source, the capture-time pose, the ON/OFF
+schedule and the stamping of the published box, and does without the preview and the
+`/fpv/tracker_trigger` subscription; `airsim_tracker_node.py` itself is untouched).
+`tools/replay_report.py` sets a replay's trace against the on-board tracker's boxes of the same
+frames (tables, a timeline figure, a review video). See "Replaying a recording" in
+`README_TRACKER.md` for the arguments, the trace and the limits.
+
 Running the node directly needs the three engine paths: the node's own defaults are bare file names, which only resolve from the `models/` directory. It also runs on the node's declared defaults (`yolo_interval` 5, `target_class_id` 2, `lost_max_count` 100, `profile` on), not on `launch.py`'s. In the acceptance stack nobody launches the tracker by hand: `betaflight/src/test/sitl/airsim_intercept_mission.py` starts it as `ros2 launch airsim_tracker launch.py show_video:=True publish_prediction:=False` and waits for `/fpv/target_bbox`.
 
 `launch.py` exposes args: `trt_engine_path`, `nanotrack_backbone`/`nanotrack_head` (engine files, resolved under the package share `models/`), `target_class_id` (default `0`), `yolo_conf_threshold` (default `0.4`), `tracker_type` (default `nanotrack`; any other value is accepted and silently ignored — every value builds the NanoTrack+DCF tracker), `enable_gimbal` (deprecated, inactive), `show_video`, `profile`, `capture_rate`, `publish_prediction`, and the DCF knobs `enable_dcf`, `dcf_fixed_template`, `dcf_lambda`. More defaults are set inline in `launch.py`, not as arguments: `yolo_interval:=4` (YOLO and the UE editor share the GPU; at 2 the detection cascade came in bursts and dented the editor's frame rate), `yolo_nms_threshold:=0.4`, `iou_reset_threshold:=0.4`, `iou_calibrate_threshold:=0.8`, `lost_max_count:=5`, and the camera intrinsics `camera.fov_deg:=72.0`, `camera.width_px:=1536`, `camera.height_px:=960` (the simulator camera; a mission run with non-default `--hfov/--img-w/--img-h` leaves the tracker at these values). All of these override the node's declared defaults, so read `launch.py`, not the `declare_parameter` lines, for what a launch actually runs with. The full table is in `README_TRACKER.md`.
@@ -39,12 +50,13 @@ Running the node directly needs the three engine paths: the node's own defaults 
 - **`tensorrt` + `pycuda`** — YOLO detection and NanoTrack inference. Critically, each GPU thread creates and manages its **own PyCUDA context** (`cuda.Device(0).make_context()`); do not import `pycuda.autoinit` (commented out on purpose in `nanotrack.py`).
 - **`opencv`** (mainline) — `cv2.dnn.NMSBoxes`, `getRectSubPix`, drawing. `opencv-contrib` is **no longer required** (it was only for `cv2.TrackerCSRT_create`, which has been removed).
 - **`scipy`**, **`numpy`**. The DCF (`dcf_tracker.py`) is pure numpy — no torch, no CUDA.
+- **`ffmpeg` and `ffprobe`** on `PATH` — the replay's video reader (`video_source.py`). The report tool `tools/replay_report.py` needs **`matplotlib`**, and Pillow plus a Chinese font for `--lang zh`. `rosbag2_py` and `ros2bag` (the replay) are declared in `package.xml`.
 - `nav_msgs` (Odometry) is used but not declared: the emu node subscribes `/fpv/odom`, the radar node publishes it. It resolves at runtime because other workspace packages pull it in; `rosdep` will not install it.
 - **`torch`** is NOT a runtime dependency anymore. It is only needed if you run the legacy scripts that still import the vendored `pytracking` (`test_trackers.py`, `scripts/test_ros2_import.py`, `run_video.py`) — none of which the tracker node uses.
 
 ## Testing
 
-Unit tests that need neither TensorRT nor a simulator live in `test/` (22 tests: the line-of-sight estimator and the published box/LOS pair — `test_target_los.py`, `test_publish_detections.py` — and box-jump detection — `test_box_jump.py`; the node methods are lifted out of the source through `ast`, so the GPU pipeline is never imported):
+Unit tests that need neither TensorRT nor a simulator live in `test/` (211 tests: the line-of-sight estimator and the published box/LOS pair — `test_target_los.py`, `test_publish_detections.py` — box-jump detection — `test_box_jump.py` — and the replay's video reader, pose timeline, schedule, node seams, launch file and report — `test_replay_*.py`, `test_video_source.py`; the node methods are lifted out of the source through `ast`, so the GPU pipeline is never imported). `test_replay_integration.py` (18 tests) runs the replay node end to end with stand-ins for the GPU pieces; it starts ROS nodes on a private domain and only runs when asked to: `AIRSIM_TRACKER_REPLAY_INTEGRATION=1 PYTHONPATH=$PWD:$PYTHONPATH python3 -m pytest -q test/test_replay_integration.py`. Without it:
 `source /opt/ros/jazzy/setup.bash && PYTHONPATH=$PWD:$PYTHONPATH python3 -m pytest -q test`,
 or `colcon test --packages-select airsim_tracker` from the workspace root. The linters are
 commented out in `package.xml`. End-to-end verification is manual:
