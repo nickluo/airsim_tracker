@@ -2,7 +2,7 @@
 
     ros2 launch airsim_tracker radar_launch.py
     ros2 launch airsim_tracker launch.py
-    ros2 launch drone_interceptor launch_relative_imm_ukf.py use_radar:=True
+    ros2 launch drone_interceptor launch_interceptor.py use_radar:=True
 """
 
 from launch import LaunchDescription

@@ -478,7 +478,7 @@ class AirSimTrackerNode(Node):
         self.camera_history = deque(maxlen=100)
         self.camera_lock = threading.Lock()
 
-        # 添加相机参数用于卡尔曼滤波器 (defaults match IMM-UKF yaml + AirSim settings.json)
+        # 添加相机参数用于卡尔曼滤波器 (defaults match the interceptor/Sim yaml + AirSim settings.json)
         self.declare_parameter('camera.fov_deg', 72.0)
         self.declare_parameter('camera.width_px', 1536)
         self.declare_parameter('camera.height_px', 960)

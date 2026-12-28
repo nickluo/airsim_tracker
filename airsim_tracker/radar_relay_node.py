@@ -7,7 +7,7 @@
 The node reads AirSim ground truth for both vehicles, corrupts it with Gaussian noise, then
 *holds* each sample in a release queue for the sampled latency before publishing it. The message
 ``header.stamp`` is the MEASUREMENT epoch (not the publish time), so a consumer can recover the
-lag and extrapolate — this is what ``interceptor_node_relative_imm_ukf`` does.
+lag and extrapolate — this is what ``interceptor_node`` does.
 
 Published (both ``nav_msgs/Odometry``, world ENU, twist in the SAME world frame):
   /fpv/radar/target        — target track

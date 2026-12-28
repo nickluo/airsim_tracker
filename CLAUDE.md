@@ -98,7 +98,7 @@ The main node `AirSimTrackerNode` (`airsim_tracker/airsim_tracker_node.py`; node
 
 **Third node — `radar_relay_node` (`radar_launch.py`), a simulated relay radar:**
 
-Feeds the `drone_interceptor` IMM-UKF's mid-course guidance so the interceptor can fly at the target
+Feeds the `drone_interceptor` node's mid-course guidance (radar relay, optional) so the interceptor can fly at the target
 before it is ever inside the camera FOV. Independent of the vision pipeline — different topics,
 different consumer path.
 
